@@ -3,8 +3,8 @@ variable "aws_region" {
   default = "ap-northeast-2"
 
   validation {
-    condition     = var.aws_region == "ap-northeast-2"
-    error_message = "This environment is pinned to Seoul (ap-northeast-2)."
+    condition     = contains(["ap-northeast-2", "ap-southeast-2"], var.aws_region)
+    error_message = "This environment supports Seoul (ap-northeast-2) or Sydney (ap-southeast-2) only."
   }
 }
 
@@ -68,7 +68,7 @@ variable "load_generator_instance_type" {
 
   validation {
     condition     = var.load_generator_instance_type == "c7i-flex.large"
-    error_message = "The formal load generator is pinned to the Seoul Free Tier eligible c7i-flex.large."
+    error_message = "The formal load generator is pinned to the Free Tier eligible c7i-flex.large."
   }
 }
 

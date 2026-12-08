@@ -4,7 +4,8 @@
 # 컨트롤러가 살아 있으면 서비스를 멈춰 정상 철거(결과 복사 → terraform destroy)를 먼저 시도하고,
 # 그와 별개로 킬스위치 Lambda를 바로 호출해 남은 EC2·ALB·RDS·Redis를 강제 삭제한다.
 set -Eeuo pipefail
-export AWS_REGION=ap-northeast-2 AWS_DEFAULT_REGION=ap-northeast-2 AWS_PAGER=''
+REGION="${REGION:-${AWS_REGION:-${AWS_DEFAULT_REGION:-ap-southeast-2}}}"
+export AWS_REGION="${REGION}" AWS_DEFAULT_REGION="${REGION}" AWS_PAGER=''
 
 controller="$(aws ec2 describe-instances \
   --filters Name=tag:Name,Values=fast-pass-auto-controller Name=instance-state-name,Values=running \

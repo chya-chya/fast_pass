@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # FastPass 12단계 무인 부하 테스트 시작 스크립트.
-# 새 AWS 계정의 CloudShell(서울 리전)에서 한 번 실행한다. 자격 증명은 CloudShell의
+# 새 AWS 계정의 CloudShell에서 한 번 실행한다 (서울 ap-northeast-2 또는 시드니 ap-southeast-2). 자격 증명은 CloudShell의
 # 로그인 세션을 그대로 쓰며 어디에도 저장하지 않는다.
 #
 #   curl -fsSL https://raw.githubusercontent.com/chya-chya/fast_pass/auto-load-test/infra/auto-run/bootstrap.sh -o bootstrap.sh
@@ -11,9 +11,15 @@
 #   MAX_HOURS      컨트롤러가 테스트를 진행할 수 있는 최대 시간 (기본 10, 8~20)
 #   GIT_REF        실행할 브랜치 (기본 auto-load-test)
 #   OWNER          승인서에 기록할 책임자 (기본 chya-chya)
+#   REGION         실행 리전 (기본: CloudShell의 현재 리전)
 set -Eeuo pipefail
 
-export AWS_REGION=ap-northeast-2 AWS_DEFAULT_REGION=ap-northeast-2 AWS_PAGER=''
+REGION="${REGION:-${AWS_REGION:-${AWS_DEFAULT_REGION:-ap-southeast-2}}}"
+case "${REGION}" in
+  ap-northeast-2|ap-southeast-2) ;;
+  *) printf '중단: 지원하지 않는 리전 %s (ap-northeast-2 또는 ap-southeast-2)\n' "${REGION}" >&2; exit 1 ;;
+esac
+export AWS_REGION="${REGION}" AWS_DEFAULT_REGION="${REGION}" AWS_PAGER=''
 REPO_URL='https://github.com/chya-chya/fast_pass.git'
 GIT_REF="${GIT_REF:-auto-load-test}"
 MAX_HOURS="${MAX_HOURS:-10}"
@@ -53,6 +59,27 @@ if [[ "${quota}" -lt 18 ]]; then
   die "EC2 On-Demand Standard vCPU 한도가 ${quota}개입니다. 18개 이상이 필요해 20개로 증가 요청을 보냈습니다. 승인 메일을 받은 뒤 다시 실행하세요."
 fi
 say "vCPU 한도 ${quota}개 확인"
+
+# 2-1. 조직 SCP 등으로 막힌 작업이 없는지 아무것도 만들지 않고 먼저 확인한다.
+ami_id="$(aws ssm get-parameter --name /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64 \
+  --query Parameter.Value --output text)"
+default_vpc="$(aws ec2 describe-vpcs --filters Name=is-default,Values=true --query 'Vpcs[0].VpcId' --output text)"
+[[ "${default_vpc}" == vpc-* ]] || aws ec2 create-default-vpc >/dev/null
+for instance_type in t3.small c7i-flex.large; do
+  dry_run="$(aws ec2 run-instances --dry-run --image-id "${ami_id}" --instance-type "${instance_type}" 2>&1 || true)"
+  [[ "${dry_run}" == *DryRunOperation* ]] || die "${instance_type} 실행 권한 확인 실패: ${dry_run}"
+done
+aws rds describe-db-instances --max-records 20 >/dev/null || die 'RDS 사용 권한이 없습니다.'
+aws elasticache describe-replication-groups --max-records 20 >/dev/null || die 'ElastiCache 사용 권한이 없습니다.'
+aws elbv2 describe-load-balancers --page-size 1 >/dev/null || die 'ALB 사용 권한이 없습니다.'
+first_azs="$(aws ec2 describe-availability-zones --filters Name=state,Values=available \
+  --query 'sort_by(AvailabilityZones,&ZoneName)[0:2].ZoneName' --output text)"
+generator_azs="$(aws ec2 describe-instance-type-offerings --location-type availability-zone \
+  --filters Name=instance-type,Values=c7i-flex.large --query 'InstanceTypeOfferings[].Location' --output text)"
+az_ok=0
+for az in ${first_azs}; do [[ " ${generator_azs} " == *" ${az} "* ]] && az_ok=1; done
+[[ ${az_ok} -eq 1 ]] || die "c7i-flex.large를 제공하는 AZ가 없습니다 (사용 AZ: ${first_azs}, 제공 AZ: ${generator_azs})."
+say "권한 사전 점검 통과 (EC2 t3.small·c7i-flex.large, RDS, ElastiCache, ALB)"
 
 # 3. 실행할 소스 커밋을 고정한다.
 git_sha="$(git ls-remote "${REPO_URL}" "refs/heads/${GIT_REF}" | awk '{print $1}')"
@@ -154,9 +181,6 @@ vpc_id="$(aws ec2 describe-vpcs --filters Name=is-default,Values=true --query 'V
 vpc_id="$(aws ec2 describe-vpcs --filters Name=is-default,Values=true --query 'Vpcs[0].VpcId' --output text)"
 subnet_id="$(aws ec2 describe-subnets --filters "Name=vpc-id,Values=${vpc_id}" Name=default-for-az,Values=true \
   --query 'Subnets[0].SubnetId' --output text)"
-ami_id="$(aws ssm get-parameter --name /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64 \
-  --query Parameter.Value --output text)"
-
 user_data="${work}/user-data.sh"
 cat >"${user_data}" <<USERDATA
 #!/bin/bash

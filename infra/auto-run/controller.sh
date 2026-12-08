@@ -77,7 +77,7 @@ budget_email='null'
 write_tfvars() {
   local app_digest="$1" runner_digest="$2"
   cat >"${tf_dir}/terraform.tfvars" <<TFVARS
-aws_region                        = "ap-northeast-2"
+aws_region                        = "${AWS_REGION}"
 environment_id                    = "${environment_id}"
 app_build_sha                     = "${GIT_SHA}"
 app_image_digest                  = ${app_digest}
