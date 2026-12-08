@@ -75,7 +75,7 @@ aws elbv2 describe-load-balancers --page-size 1 >/dev/null || die 'ALB 사용 �
 first_azs="$(aws ec2 describe-availability-zones --filters Name=state,Values=available \
   --query 'sort_by(AvailabilityZones,&ZoneName)[0:2].ZoneName' --output text)"
 generator_azs="$(aws ec2 describe-instance-type-offerings --location-type availability-zone \
-  --filters Name=instance-type,Values=c7i-flex.large --query 'InstanceTypeOfferings[].Location' --output text)"
+  --filters Name=instance-type,Values=c7i-flex.large --query 'InstanceTypeOfferings[].Location' --output text | tr -s '\t\n' '  ')"
 az_ok=0
 for az in ${first_azs}; do [[ " ${generator_azs} " == *" ${az} "* ]] && az_ok=1; done
 [[ ${az_ok} -eq 1 ]] || die "c7i-flex.large를 제공하는 AZ가 없습니다 (사용 AZ: ${first_azs}, 제공 AZ: ${generator_azs})."
