@@ -117,6 +117,12 @@ variable "artifact_bucket_force_destroy" {
   default     = false
 }
 
+variable "ecr_force_delete" {
+  description = "Allow terraform destroy to delete ECR repositories that still hold images. The unattended runner enables it after copying artifacts."
+  type        = bool
+  default     = false
+}
+
 variable "app_image_digest" {
   description = "Immutable ECR digest. When null, Terraform creates no EC2 app instance."
   type        = string
@@ -158,6 +164,17 @@ variable "db_instance_class" {
   validation {
     condition     = contains(["db.t3.micro", "db.t4g.micro"], var.db_instance_class)
     error_message = "RDS must use a PostgreSQL Free Tier eligible class."
+  }
+}
+
+variable "db_engine_version" {
+  description = "Exact PostgreSQL 16 minor version. The unattended runner picks an available 16.x minor when the default is retired."
+  type        = string
+  default     = "16.15"
+
+  validation {
+    condition     = can(regex("^16\\.[0-9]+$", var.db_engine_version))
+    error_message = "db_engine_version must be an exact PostgreSQL 16 minor version such as 16.15."
   }
 }
 

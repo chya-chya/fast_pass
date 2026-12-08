@@ -1,6 +1,7 @@
 resource "aws_ecr_repository" "app" {
   name                 = "${local.name}/app"
   image_tag_mutability = "IMMUTABLE"
+  force_delete         = var.ecr_force_delete
 
   image_scanning_configuration {
     scan_on_push = true
@@ -30,6 +31,7 @@ resource "aws_ecr_lifecycle_policy" "app" {
 resource "aws_ecr_repository" "runner" {
   name                 = "${local.name}/runner"
   image_tag_mutability = "IMMUTABLE"
+  force_delete         = var.ecr_force_delete
 
   image_scanning_configuration {
     scan_on_push = true
