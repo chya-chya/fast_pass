@@ -79,6 +79,13 @@ leftovers="$(aws resourcegroupstaggingapi get-resources --tag-filters Key=Projec
 self_id="$(TOKEN=$(curl -s -X PUT http://169.254.169.254/latest/api/token -H 'X-aws-ec2-metadata-token-ttl-seconds: 60') \
   && curl -s -H "X-aws-ec2-metadata-token: ${TOKEN}" http://169.254.169.254/latest/meta-data/instance-id)"
 leftovers="$(jq -c --arg self "${self_id}" '[.[] | select(endswith("/" + $self) | not)]' <<<"${leftovers}")"
+# 태깅 API는 이미 terminated된 EC2를 한동안 계속 보여 준다. 실제로 살아 있는 EC2만 남긴다.
+live_instances="$(aws ec2 describe-instances --filters Name=tag:Project,Values=fast_pass \
+  Name=instance-state-name,Values=pending,running,stopping,stopped \
+  --query 'Reservations[].Instances[].InstanceId' --output json 2>/dev/null || echo '[]')"
+leftovers="$(jq -c --argjson live "${live_instances}" --arg self "${self_id}" \
+  '[.[] | select((contains(":instance/") | not) or ((split("/") | last) as $id | ($live | index($id)) != null and $id != $self))]' \
+  <<<"${leftovers}")"
 if [[ "$(jq length <<<"${leftovers}")" -gt 0 ]]; then
   echo "leftover tagged resources after destroy: ${leftovers}"
   aws lambda invoke --function-name fast-pass-auto-killswitch --invocation-type Event \
