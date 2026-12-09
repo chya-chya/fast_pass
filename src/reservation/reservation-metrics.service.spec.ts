@@ -108,6 +108,57 @@ describe('ReservationMetricsService', () => {
     expect(metrics.collectionUp.set).toHaveBeenCalledWith(1);
   });
 
+  it('keeps the retry scan complete when entries are acked between XINFO and XPENDING', async () => {
+    const redis = {
+      xlen: jest.fn().mockResolvedValue(5),
+      xrange: jest.fn().mockResolvedValue([]),
+      xinfo: jest
+        .fn()
+        .mockResolvedValue([
+          ['name', RESERVATION_CONSUMER_GROUP, 'pending', 5],
+        ]),
+      xpending: jest.fn().mockResolvedValue([['4-0', 'worker-1', 10, 1]]),
+    };
+    const { service, metrics } = createService(redis);
+
+    await service.refreshQueueMetrics();
+
+    expect(metrics.retryComplete.set).toHaveBeenCalledWith(1);
+    expect(metrics.collectionUp.set).toHaveBeenCalledWith(1);
+  });
+
+  it('reports an incomplete retry scan only when the scan limit truncates it', async () => {
+    process.env.RESERVATION_METRICS_PEL_SCAN_LIMIT = '100';
+    const redis = {
+      xlen: jest.fn().mockResolvedValue(500),
+      xrange: jest.fn().mockResolvedValue([]),
+      xinfo: jest
+        .fn()
+        .mockResolvedValue([
+          ['name', RESERVATION_CONSUMER_GROUP, 'pending', 500],
+        ]),
+      xpending: jest
+        .fn()
+        .mockResolvedValue(
+          Array.from({ length: 100 }, (_, index) => [
+            `${index}-0`,
+            'worker-1',
+            10,
+            1,
+          ]),
+        ),
+    };
+    const { service, metrics } = createService(redis);
+
+    try {
+      await service.refreshQueueMetrics();
+    } finally {
+      delete process.env.RESERVATION_METRICS_PEL_SCAN_LIMIT;
+    }
+
+    expect(metrics.retryComplete.set).toHaveBeenCalledWith(0);
+  });
+
   it('marks collection unavailable without replacing gauges with false zeroes', async () => {
     const redis = {
       xlen: jest.fn().mockRejectedValue(new Error('redis unavailable')),

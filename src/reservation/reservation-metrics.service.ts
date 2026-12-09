@@ -201,10 +201,14 @@ export class ReservationMetricsService
       '+',
       Math.min(processing, scanLimit),
     )) as unknown as PendingRow[];
+    // XINFO and XPENDING are separate reads. Under load, workers ack entries
+    // between them, so XPENDING often returns fewer rows than `processing`.
+    // That shrinkage still means the whole PEL was scanned; the scan is only
+    // incomplete when it was truncated at the scan limit.
     return {
       processing,
       retry: rows.filter((entry) => Number(entry[3]) > 1).length,
-      complete: processing <= scanLimit && rows.length >= processing,
+      complete: processing <= scanLimit || rows.length < scanLimit,
     };
   }
 

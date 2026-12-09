@@ -342,6 +342,13 @@ function monitored(input, promise) {
     error.monitoringInput = input;
     const code = String(cause?.code || '').toUpperCase();
     error.monitoringErrorCode = /^[A-Z0-9_]{2,32}$/.test(code) ? code : null;
+    // Keep the cause out of artifacts but visible in the run's stderr log.
+    const detail = [cause?.name, cause?.message, cause?.cause?.code]
+      .filter(Boolean)
+      .join(': ')
+      .replace(/[^\x20-\x7e]/g, ' ')
+      .slice(0, 200);
+    process.stderr.write(`watchdog input ${input} failed: ${detail}\n`);
     throw error;
   });
 }
