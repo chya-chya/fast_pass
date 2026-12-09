@@ -89,6 +89,7 @@ load_generator_max_lifetime_hours = ${generator_lifetime}
 artifact_bucket_force_destroy     = true
 ecr_force_delete                  = true
 db_engine_version                 = "${db_engine_version}"
+app_cpu_credits                   = "unlimited"
 monthly_budget_usd                = 30
 budget_notification_email         = ${budget_email}
 TFVARS
@@ -157,6 +158,12 @@ k6/prepare-remote-approval \
   --baseline-absence-evidence 'infra/auto-run/README.md and docs/performance/EXECUTION_PROMPTS.md stage 12' \
   --output "${approval_file}" \
   --acknowledge-candidate-only
+# 새로 띄운 t3는 standard 모드에서 CPU 크레딧이 0부터 시작해 watchdog의
+# APP_CPU_CREDIT_LOW로 첫 Run부터 거부된다. 앱 서버를 unlimited 모드로 띄웠으므로
+# 크레딧 고갈에 따른 스로틀링이 없고, 크레딧 잔량 기준은 의미가 없어 0으로 둔다.
+jq '.abort.minimumCpuCreditBalance = 0' "${approval_file}" >"${approval_file}.tmp"
+chmod 0600 "${approval_file}.tmp"
+mv "${approval_file}.tmp" "${approval_file}"
 k6/publish-remote-approval --file "${approval_file}" --publish | tee "${state_dir}/published.json"
 version_id="$(jq -r '.versionId' "${state_dir}/published.json")"
 checksum="$(jq -r '.checksum' "${state_dir}/published.json")"

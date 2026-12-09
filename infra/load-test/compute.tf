@@ -70,7 +70,7 @@ resource "aws_instance" "app" {
   monitoring                  = false
 
   credit_specification {
-    cpu_credits = "standard"
+    cpu_credits = var.app_cpu_credits
   }
 
   metadata_options {

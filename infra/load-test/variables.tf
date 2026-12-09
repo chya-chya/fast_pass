@@ -50,6 +50,17 @@ variable "app_instance_count" {
   }
 }
 
+variable "app_cpu_credits" {
+  description = "T3 credit mode for the app fleet. A freshly launched standard-mode t3 starts with no credits; unlimited avoids throttling and bills surplus vCPU-hours instead."
+  type        = string
+  default     = "standard"
+
+  validation {
+    condition     = contains(["standard", "unlimited"], var.app_cpu_credits)
+    error_message = "app_cpu_credits must be standard or unlimited."
+  }
+}
+
 variable "pm2_app_instances" {
   description = "PM2 cluster workers per EC2 application instance."
   type        = number
