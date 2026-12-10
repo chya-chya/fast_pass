@@ -34,8 +34,12 @@ import {
 
 const { Pool } = pg;
 const execFileAsync = promisify(execFile);
-const DATABASE_CACHE_MAX_AGE_MS = 3 * 60_000;
-const REDIS_CACHE_MAX_AGE_MS = 3 * 60_000;
+// A 60 s RDS/ElastiCache datapoint is stamped with its period start and is
+// often published 2-4 minutes later (observed in ap-southeast-2), so a 3 minute
+// limit made healthy runs abort as stale. Saturation still needs three
+// distinct datapoints, so this only tolerates normal CloudWatch latency.
+const DATABASE_CACHE_MAX_AGE_MS = 5 * 60_000;
+const REDIS_CACHE_MAX_AGE_MS = 5 * 60_000;
 const EC2_CACHE_MAX_AGE_MS = 10 * 60_000;
 const APP_INSTANCE_VCPUS = 2;
 const repositoryRoot = path.resolve(
