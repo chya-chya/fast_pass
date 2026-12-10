@@ -40,6 +40,8 @@ const execFileAsync = promisify(execFile);
 // distinct datapoints, so this only tolerates normal CloudWatch latency.
 const DATABASE_CACHE_MAX_AGE_MS = 5 * 60_000;
 const REDIS_CACHE_MAX_AGE_MS = 5 * 60_000;
+const CLOUDWATCH_SETTLE_MS = 5 * 60_000;
+const CLOUDWATCH_SETTLE_POLL_MS = 20_000;
 const EC2_CACHE_MAX_AGE_MS = 10 * 60_000;
 const APP_INSTANCE_VCPUS = 2;
 const repositoryRoot = path.resolve(
@@ -816,6 +818,69 @@ async function main() {
           config.watchdogPollIntervalMs - (Date.now() - sampleStartedAt),
         ),
       );
+    }
+    if (
+      requiresIndependentCloudWatchCoverage(config) &&
+      !hasIndependentCloudWatchCoverage(
+        state.cloudwatchObservationCounts,
+        config.watchdogConsecutiveViolations,
+      )
+    ) {
+      // RDS/ElastiCache datapoints for the last minutes of the run are often
+      // published a few minutes after k6 stops. Keep reading CloudWatch for a
+      // bounded time and count only datapoints whose period overlaps the run.
+      const runEndedAt = Date.now();
+      const settleDeadline = runEndedAt + CLOUDWATCH_SETTLE_MS;
+      const lateConsecutive = {};
+      const lateThresholds = {
+        DATABASE_CPU_SATURATED: ['databaseCpuPercent', 'databaseCpuPercent'],
+        REDIS_CPU_SATURATED: ['redisCpuPercent', 'redisCpuPercent'],
+        REDIS_MEMORY_SATURATED: ['redisMemoryPercent', 'redisMemoryPercent'],
+      };
+      while (
+        Date.now() < settleDeadline &&
+        !hasIndependentCloudWatchCoverage(
+          state.cloudwatchObservationCounts,
+          config.watchdogConsecutiveViolations,
+        )
+      ) {
+        await sleep(CLOUDWATCH_SETTLE_POLL_MS);
+        cloudwatchCache.collectedAt = 0;
+        let awsSample;
+        try {
+          awsSample = await collectAwsSample(cloudwatchCache);
+        } catch {
+          continue;
+        }
+        const observations = awsSample.cloudwatchObservations;
+        const freshCodes = freshCloudWatchCodes(
+          previousCloudWatchObservations,
+          observations,
+        );
+        const runCodes = cloudWatchCodesOverlappingRun(
+          observations,
+          freshCodes,
+          state.startedAt,
+        ).filter((code) => Date.parse(observations[code]) < runEndedAt);
+        for (const code of freshCodes) {
+          previousCloudWatchObservations[code] = observations[code];
+        }
+        for (const code of runCodes) {
+          state.cloudwatchObservationCounts[code] += 1;
+          const [valueKey, thresholdKey] = lateThresholds[code];
+          const value = Number(awsSample[valueKey] || 0);
+          state.maxima[valueKey] = Math.max(state.maxima[valueKey] || 0, value);
+          lateConsecutive[code] =
+            value > state.thresholds[thresholdKey]
+              ? (lateConsecutive[code] || 0) + 1
+              : 0;
+          if (lateConsecutive[code] >= config.watchdogConsecutiveViolations) {
+            await finish('ABORTED', code);
+            process.exitCode = 2;
+            return;
+          }
+        }
+      }
     }
     if (
       requiresIndependentCloudWatchCoverage(config) &&
