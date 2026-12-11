@@ -43,6 +43,8 @@ const REDIS_CACHE_MAX_AGE_MS = 5 * 60_000;
 const CLOUDWATCH_SETTLE_MS = 5 * 60_000;
 const CLOUDWATCH_SETTLE_POLL_MS = 20_000;
 const EC2_CACHE_MAX_AGE_MS = 10 * 60_000;
+const CLOUDWATCH_STALE_GRACE_MS = 3 * 60_000;
+const CLOUDWATCH_STALE_REFRESH_MS = 15_000;
 const APP_INSTANCE_VCPUS = 2;
 const repositoryRoot = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -124,7 +126,7 @@ function requiresIndependentCloudWatchCoverage(config, env = process.env) {
   );
 }
 
-async function collectAwsSample(cache) {
+async function collectAwsSample(cache, { staleGraceMs = 0 } = {}) {
   const ids = remoteIds(process.env);
   const region = process.env.AWS_REGION || 'ap-northeast-2';
   const databaseIdentifier = process.env.DATABASE_IDENTIFIER || '';
@@ -303,36 +305,48 @@ async function collectAwsSample(cache) {
     cache.collectedAt = Date.now();
   }
   const now = Date.now();
-  assertCloudWatchMetricFresh(
-    cache.value.cloudwatchObservations.DATABASE_CPU_SATURATED,
-    now,
-    DATABASE_CACHE_MAX_AGE_MS,
-    'database CPU',
-  );
-  assertCloudWatchMetricFresh(
-    cache.value.cloudwatchObservations.REDIS_CPU_SATURATED,
-    now,
-    REDIS_CACHE_MAX_AGE_MS,
-    'Redis CPU',
-  );
-  assertCloudWatchMetricFresh(
-    cache.value.cloudwatchObservations.REDIS_MEMORY_SATURATED,
-    now,
-    REDIS_CACHE_MAX_AGE_MS,
-    'Redis memory',
-  );
-  assertCloudWatchMetricFresh(
-    cache.value.cpuCreditObservedAt,
-    now,
-    EC2_CACHE_MAX_AGE_MS,
-    'EC2 CPU credit',
-  );
-  assertCloudWatchMetricFresh(
-    cache.value.appCpuObservedAt,
-    now,
-    EC2_CACHE_MAX_AGE_MS,
-    'EC2 CPU',
-  );
+  const freshnessChecks = [
+    [
+      cache.value.cloudwatchObservations.DATABASE_CPU_SATURATED,
+      DATABASE_CACHE_MAX_AGE_MS,
+      'database CPU',
+    ],
+    [
+      cache.value.cloudwatchObservations.REDIS_CPU_SATURATED,
+      REDIS_CACHE_MAX_AGE_MS,
+      'Redis CPU',
+    ],
+    [
+      cache.value.cloudwatchObservations.REDIS_MEMORY_SATURATED,
+      REDIS_CACHE_MAX_AGE_MS,
+      'Redis memory',
+    ],
+    [cache.value.cpuCreditObservedAt, EC2_CACHE_MAX_AGE_MS, 'EC2 CPU credit'],
+    [cache.value.appCpuObservedAt, EC2_CACHE_MAX_AGE_MS, 'EC2 CPU'],
+  ];
+  let staleError = null;
+  for (const [timestamp, maximumAge, label] of freshnessChecks) {
+    try {
+      assertCloudWatchMetricFresh(timestamp, now, maximumAge, label);
+    } catch (error) {
+      staleError = error;
+      break;
+    }
+  }
+  if (staleError) {
+    // CloudWatch publishes late now and then. The watchdog polls every few
+    // seconds but reads CloudWatch once a minute, so one late datapoint would
+    // otherwise fail three polls in a row from the same cached read. Re-read
+    // sooner, and fail only after the data has stayed stale for the grace
+    // period. The preflight passes no grace and stays strict.
+    cache.staleSince ??= now;
+    if (now - cache.collectedAt >= CLOUDWATCH_STALE_REFRESH_MS) {
+      cache.collectedAt = 0;
+    }
+    if (now - cache.staleSince >= staleGraceMs) throw staleError;
+  } else {
+    cache.staleSince = null;
+  }
   return {
     unhealthyTargets,
     ...cache.value,
@@ -505,7 +519,7 @@ async function main() {
   let previousQueueDepth = null;
   let consecutive = {};
   let previousCloudWatchObservations = {};
-  const cloudwatchCache = { value: null, collectedAt: 0 };
+  const cloudwatchCache = { value: null, collectedAt: 0, staleSince: null };
 
   const finish = async (status, abortReason = null) => {
     if (state.finishedAt) return;
@@ -574,7 +588,9 @@ async function main() {
                   cpuCreditObservedAt: null,
                   cloudwatchObservations: {},
                 })
-              : collectAwsSample(cloudwatchCache),
+              : collectAwsSample(cloudwatchCache, {
+                  staleGraceMs: preflightOnly ? 0 : CLOUDWATCH_STALE_GRACE_MS,
+                }),
           ),
         ]);
         const requests = metricValue(snapshot, 'reservation_request_total');
