@@ -76,7 +76,22 @@ if [[ "${SCENARIO}" =~ ^(spike|soak)$ ]] || [[ "${REMOTE_APPROVAL_VERIFIED:-fals
 fi
 
 if [[ ${watchdog_enabled} -eq 1 ]]; then
-  if ! node k6/tools/watchdog.mjs --preflight; then
+  # CloudWatch datapoints for freshly launched instances, RDS and ElastiCache
+  # can lag by several minutes, so a single failed preflight sample is retried
+  # before the run is rejected. Nothing has been sent to the target yet.
+  preflight_attempts="${WATCHDOG_PREFLIGHT_ATTEMPTS:-10}"
+  preflight_ok=0
+  for ((attempt = 1; attempt <= preflight_attempts; attempt++)); do
+    if node k6/tools/watchdog.mjs --preflight; then
+      preflight_ok=1
+      break
+    fi
+    if ((attempt < preflight_attempts)); then
+      echo "watchdog preflight attempt ${attempt}/${preflight_attempts} failed; retrying in 30s" >&2
+      sleep "${WATCHDOG_PREFLIGHT_RETRY_SECONDS:-30}"
+    fi
+  done
+  if [[ ${preflight_ok} -ne 1 ]]; then
     node k6/tools/artifact-state.mjs incomplete FAILED PREFLIGHT_REJECTED
     artifact_open=0
     exit 78

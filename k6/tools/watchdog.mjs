@@ -273,7 +273,14 @@ async function collectAwsSample(cache) {
         redisMemoryTimestamp,
       ].every(Number.isFinite)
     ) {
-      throw new Error('CloudWatch inputs are incomplete');
+      const missing = [
+        `credit=${creditValues.length}/${creditTimestamps.length}`,
+        `appCpu=${cpuValues.length}/${cpuTimestamps.length}`,
+        `databaseCpu=${Number.isFinite(databaseCpuPercent)}`,
+        `redisCpu=${Number.isFinite(redisCpuPercent)}`,
+        `redisMemory=${Number.isFinite(redisMemoryPercent)}`,
+      ].join(' ');
+      throw new Error(`CloudWatch inputs are incomplete (${missing})`);
     }
     const cpuCreditObservedAt = new Date(
       Math.min(...creditTimestamps),
