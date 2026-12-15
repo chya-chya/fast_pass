@@ -32,6 +32,18 @@ async function bootstrap() {
   SwaggerModule.setup('api', app, document);
 
   console.log('Deploy Test: CI/CD Pipeline triggered');
+  // Keep idle connections open longer than the load balancer's idle timeout
+  // (60s). With Node's 5s default, the ALB can reuse a connection the app has
+  // just closed and answer that request with a 502 of its own.
+  const server = app.getHttpServer() as {
+    keepAliveTimeout: number;
+    headersTimeout: number;
+  };
+  const keepAliveTimeoutMs = Number(
+    process.env.HTTP_KEEP_ALIVE_TIMEOUT_MS ?? 65_000,
+  );
+  server.keepAliveTimeout = keepAliveTimeoutMs;
+  server.headersTimeout = keepAliveTimeoutMs + 1_000;
   await app.listen(process.env.PORT ?? 3000);
   await startWorkerMetricsServer();
 }
