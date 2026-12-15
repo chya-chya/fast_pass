@@ -45,6 +45,7 @@ const CLOUDWATCH_SETTLE_POLL_MS = 20_000;
 const EC2_CACHE_MAX_AGE_MS = 10 * 60_000;
 const CLOUDWATCH_STALE_GRACE_MS = 3 * 60_000;
 const CLOUDWATCH_STALE_REFRESH_MS = 15_000;
+const DATABASE_PROBE_GRACE_MS = 60_000;
 const APP_INSTANCE_VCPUS = 2;
 const repositoryRoot = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -481,6 +482,7 @@ async function main() {
     redisEvictions: 0,
     monitoringFailures: 0,
     monitoringFailureCounts: {},
+    databaseProbeMisses: 0,
     lastMonitoringFailure: null,
     monitoringInputs: {
       application: config.isLocal
@@ -520,6 +522,7 @@ async function main() {
   let consecutive = {};
   let previousCloudWatchObservations = {};
   const cloudwatchCache = { value: null, collectedAt: 0, staleSince: null };
+  const databaseProbe = { lastResult: null, failingSince: null };
 
   const finish = async (status, abortReason = null) => {
     if (state.finishedAt) return;
@@ -562,11 +565,39 @@ async function main() {
           ),
           monitored(
             'postgresql',
-            pool.query(
-              `SELECT numbackends::int AS connections,
+            pool
+              .query(
+                `SELECT numbackends::int AS connections,
                     current_setting('max_connections')::int AS maximum
              FROM pg_stat_database WHERE datname = current_database()`,
-            ),
+              )
+              .then(
+                (result) => {
+                  databaseProbe.failingSince = null;
+                  databaseProbe.lastResult = result;
+                  return result;
+                },
+                (cause) => {
+                  // A busy micro RDS instance sometimes misses the watchdog's
+                  // own 5s connect or query timeout while application writes
+                  // still succeed. Reuse the last connection count for a
+                  // short grace period instead of aborting on one stall.
+                  const now = Date.now();
+                  databaseProbe.failingSince ??= now;
+                  if (
+                    preflightOnly ||
+                    !databaseProbe.lastResult ||
+                    now - databaseProbe.failingSince >= DATABASE_PROBE_GRACE_MS
+                  ) {
+                    throw cause;
+                  }
+                  state.databaseProbeMisses += 1;
+                  process.stderr.write(
+                    `watchdog input postgresql missed a sample; reusing the previous one: ${String(cause?.message || cause).slice(0, 120)}\n`,
+                  );
+                  return databaseProbe.lastResult;
+                },
+              ),
           ),
           monitored('redis', redis.info()),
           monitored('load_generator_cpu', generatorCpuPercent()),
