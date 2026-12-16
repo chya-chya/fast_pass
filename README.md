@@ -7,18 +7,18 @@
 
 ## 🚀 Key Features
 
-- **🔒 완벽한 동시성 제어 (Concurrency Control)**
-  - **1차 방어**: `Redis` 기반의 분산 락(Redlock)을 사용하여 다중 서버 환경에서의 레이스 컨디션 방어.
-  - **2차 방어**: `PostgreSQL`의 Optimistic Lock (Version checking)을 통해 락 만료 등의 엣지 케이스에서도 데이터 무결성 보장.
+- **🔒 동시성 제어 (Concurrency Control)**
+  - **1차 방어**: `Redis` Lua 스크립트로 좌석 상태를 원자적으로 선점하고, 캐시 MISS일 때만 분산 락(Redlock)으로 DB를 확인.
+  - **2차 방어**: `PostgreSQL` 제약 조건으로 같은 좌석의 활성 예약이 두 건 이상 저장되지 않도록 보장.
 - **⚡ 고성능 비동기 쓰기 전략 (Write-Back Strategy)**
   - 쓰기 지연 처리를 통한 처리량 극대화: 예약 요청 시 DB에 직접 Write 트랜잭션을 발생시키지 않고, Redis Queue에 우선 적재하여 DB의 I/O 부하를 분산.
   - 응답성 개선: 사용자에게는 예약 접수(Pending) 상태를 즉시 응답하여 UX를 개선하고, 백그라운드 워커가 순차적으로 DB에 영속화하는 아키텍처 구현.
-  - 데이터 안정성 확보: Redis의 AOF(Append Only File) 설정과 noeviction 정책을 결합하여 비동기 처리 중 발생할 수 있는 데이터 유실 리스크를 최소화.
+  - 데이터 안정성 확보: Redis Streams consumer group으로 at-least-once 처리하고, 실패 메시지는 XAUTOCLAIM 재처리와 DLQ로 보존 ([큐 내구성 검증](docs/performance/QUEUE_DURABILITY.md)).
 - **🛡 보안 (Security)**
   - `JWT` (Access Token) 기반 인증 시스템.
   - `Bcrypt`를 이용한 비밀번호 암호화.
 - **📊 성능 중심 설계**
-  - `K6` 부하 테스트를 통해 500+ VUs(Virtual Users) 환경에서의 안정성 검증.
+  - `K6`로 VU 모델과 도착률(RPS) 모델을 분리해 AWS 격리 환경에서 원격 검증 ([결과](docs/performance/PHASE12_RESULTS.md)).
   - Raw Query 및 인덱스 최적화를 통한 DB 성능 극대화.
 ---
 
@@ -198,8 +198,13 @@ src/
 
 ## 📈 Performance Results (Summary)
 
-- **Concurrency**: 100% 데이터 정합성 보장 (500명 동시 요청 시 1명 성공, 499명 409 Conflict 반환).
-- **Latency**: 50 VU 기준 p(95) **21ms** 달성.
+2026-12-15 AWS 격리 환경(앱 t3.small × 7, RDS db.t4g.micro, ElastiCache cache.t3.micro)에서 승인된 원격 부하 테스트 11개 Run을 모두 통과했습니다. 상세 표와 Run ID는 [12단계 결과 분석](docs/performance/PHASE12_RESULTS.md)에 있습니다.
+
+- **처리량**: 100 RPS를 180초씩 3회 반복해 모두 통과(dropped 0, 예상 밖 오류 0). 100 RPS는 승인된 상한이며 측정된 한계가 아닙니다.
+- **접수 지연**: 100 RPS 3회의 예약 접수 p95 중앙값 **17.55 ms** (범위 17.22–18.01 ms), p99 중앙값 39.14 ms.
+- **정합성**: 요청 335,100건 중 접수 335,090건, 정상 충돌 10건. 큐 drain 후 접수 ID·처리 ID·DB 저장 ID가 모든 Run에서 일치했고 중복은 0건입니다.
+- **지속성**: 65 RPS 60분 동안 234,001건 처리, 10분 구간별 접수 p95 16.93–17.27 ms. 같은 시간 DB CPU가 51%까지 올라 영속화 큐가 최대 2,197까지 쌓였다가 10.2초 만에 비워졌습니다.
+- **한계**: 같은 조건의 기준선이 없어 개선율은 주장하지 않습니다.
 
 ---
 
