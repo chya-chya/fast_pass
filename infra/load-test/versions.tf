@@ -26,6 +26,15 @@ data "aws_availability_zones" "available" {
   state = "available"
 }
 
+data "aws_ec2_instance_type_offerings" "load_generator" {
+  location_type = "availability-zone"
+
+  filter {
+    name   = "instance-type"
+    values = [var.load_generator_instance_type]
+  }
+}
+
 data "aws_ami" "al2023" {
   most_recent = true
   owners      = ["amazon"]

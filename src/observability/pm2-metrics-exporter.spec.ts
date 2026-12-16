@@ -1,4 +1,8 @@
-import { renderPm2Metrics } from './pm2-metrics-exporter';
+import {
+  PM2_INVENTORY_MAX_AGE_MS,
+  Pm2InventoryCache,
+  renderPm2Metrics,
+} from './pm2-metrics-exporter';
 
 describe('PM2 metrics exporter', () => {
   it('reports online state and restart totals for FastPass workers only', () => {
@@ -47,5 +51,40 @@ describe('PM2 metrics exporter', () => {
     expect(metrics).toContain('instance="host\\"\\\\line\\nnext"');
     expect(metrics).not.toContain('NaN');
     expect(metrics).not.toContain('Infinity');
+  });
+
+  it('serves the last inventory while it is fresh even if a later read fails', async () => {
+    let now = 1_000;
+    const read = jest
+      .fn()
+      .mockResolvedValueOnce([{ name: 'fast_pass', pm_id: 0 }])
+      .mockRejectedValue(new Error('pm2 jlist timed out'));
+    const cache = new Pm2InventoryCache(read, () => now);
+
+    await expect(cache.current()).resolves.toEqual([
+      { name: 'fast_pass', pm_id: 0 },
+    ]);
+    now += 5_000;
+    await cache.refresh();
+    await expect(cache.current()).resolves.toEqual([
+      { name: 'fast_pass', pm_id: 0 },
+    ]);
+    now += PM2_INVENTORY_MAX_AGE_MS;
+    await expect(cache.current()).resolves.toBeNull();
+  });
+
+  it('does not start overlapping pm2 reads', async () => {
+    let release: (value: unknown[]) => void = () => undefined;
+    const read = jest.fn(
+      () => new Promise<unknown[]>((resolve) => (release = resolve)),
+    );
+    const cache = new Pm2InventoryCache(read as never);
+
+    const first = cache.refresh();
+    const second = cache.refresh();
+    release([]);
+    await Promise.all([first, second]);
+
+    expect(read).toHaveBeenCalledTimes(1);
   });
 });

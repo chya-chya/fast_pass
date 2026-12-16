@@ -63,7 +63,7 @@
         "production": { "const": false },
         "baseUrl": { "type": "string", "pattern": "^http://[A-Za-z0-9.-]+$" },
         "awsAccountId": { "type": "string", "pattern": "^[0-9]{12}$" },
-        "region": { "const": "ap-northeast-2" },
+        "region": { "enum": ["ap-northeast-2", "ap-southeast-2"] },
         "artifactBucket": { "$ref": "#/definitions/bucket" },
         "approvalBucket": { "$ref": "#/definitions/bucket" },
         "approvalKey": {
@@ -73,7 +73,7 @@
         },
         "targetGroupArn": {
           "type": "string",
-          "pattern": "^arn:aws:elasticloadbalancing:ap-northeast-2:[0-9]{12}:targetgroup/"
+          "pattern": "^arn:aws:elasticloadbalancing:ap-(northeast|southeast)-2:[0-9]{12}:targetgroup/"
         },
         "appInstanceIds": {
           "type": "array",

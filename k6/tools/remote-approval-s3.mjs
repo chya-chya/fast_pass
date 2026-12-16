@@ -14,7 +14,7 @@ export async function fetchVersionedRemoteApproval({
   approvalId,
   versionId,
   checksum,
-  region = 'ap-northeast-2',
+  region = process.env.AWS_REGION || 'ap-northeast-2',
   now = new Date(),
   requireActiveWindow = true,
 }) {

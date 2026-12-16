@@ -34,9 +34,18 @@ import {
 
 const { Pool } = pg;
 const execFileAsync = promisify(execFile);
-const DATABASE_CACHE_MAX_AGE_MS = 3 * 60_000;
-const REDIS_CACHE_MAX_AGE_MS = 3 * 60_000;
+// A 60 s RDS/ElastiCache datapoint is stamped with its period start and is
+// often published 2-4 minutes later (observed in ap-southeast-2), so a 3 minute
+// limit made healthy runs abort as stale. Saturation still needs three
+// distinct datapoints, so this only tolerates normal CloudWatch latency.
+const DATABASE_CACHE_MAX_AGE_MS = 5 * 60_000;
+const REDIS_CACHE_MAX_AGE_MS = 5 * 60_000;
+const CLOUDWATCH_SETTLE_MS = 5 * 60_000;
+const CLOUDWATCH_SETTLE_POLL_MS = 20_000;
 const EC2_CACHE_MAX_AGE_MS = 10 * 60_000;
+const CLOUDWATCH_STALE_GRACE_MS = 3 * 60_000;
+const CLOUDWATCH_STALE_REFRESH_MS = 15_000;
+const DATABASE_PROBE_GRACE_MS = 60_000;
 const APP_INSTANCE_VCPUS = 2;
 const repositoryRoot = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -118,7 +127,7 @@ function requiresIndependentCloudWatchCoverage(config, env = process.env) {
   );
 }
 
-async function collectAwsSample(cache) {
+async function collectAwsSample(cache, { staleGraceMs = 0 } = {}) {
   const ids = remoteIds(process.env);
   const region = process.env.AWS_REGION || 'ap-northeast-2';
   const databaseIdentifier = process.env.DATABASE_IDENTIFIER || '';
@@ -267,7 +276,14 @@ async function collectAwsSample(cache) {
         redisMemoryTimestamp,
       ].every(Number.isFinite)
     ) {
-      throw new Error('CloudWatch inputs are incomplete');
+      const missing = [
+        `credit=${creditValues.length}/${creditTimestamps.length}`,
+        `appCpu=${cpuValues.length}/${cpuTimestamps.length}`,
+        `databaseCpu=${Number.isFinite(databaseCpuPercent)}`,
+        `redisCpu=${Number.isFinite(redisCpuPercent)}`,
+        `redisMemory=${Number.isFinite(redisMemoryPercent)}`,
+      ].join(' ');
+      throw new Error(`CloudWatch inputs are incomplete (${missing})`);
     }
     const cpuCreditObservedAt = new Date(
       Math.min(...creditTimestamps),
@@ -290,36 +306,48 @@ async function collectAwsSample(cache) {
     cache.collectedAt = Date.now();
   }
   const now = Date.now();
-  assertCloudWatchMetricFresh(
-    cache.value.cloudwatchObservations.DATABASE_CPU_SATURATED,
-    now,
-    DATABASE_CACHE_MAX_AGE_MS,
-    'database CPU',
-  );
-  assertCloudWatchMetricFresh(
-    cache.value.cloudwatchObservations.REDIS_CPU_SATURATED,
-    now,
-    REDIS_CACHE_MAX_AGE_MS,
-    'Redis CPU',
-  );
-  assertCloudWatchMetricFresh(
-    cache.value.cloudwatchObservations.REDIS_MEMORY_SATURATED,
-    now,
-    REDIS_CACHE_MAX_AGE_MS,
-    'Redis memory',
-  );
-  assertCloudWatchMetricFresh(
-    cache.value.cpuCreditObservedAt,
-    now,
-    EC2_CACHE_MAX_AGE_MS,
-    'EC2 CPU credit',
-  );
-  assertCloudWatchMetricFresh(
-    cache.value.appCpuObservedAt,
-    now,
-    EC2_CACHE_MAX_AGE_MS,
-    'EC2 CPU',
-  );
+  const freshnessChecks = [
+    [
+      cache.value.cloudwatchObservations.DATABASE_CPU_SATURATED,
+      DATABASE_CACHE_MAX_AGE_MS,
+      'database CPU',
+    ],
+    [
+      cache.value.cloudwatchObservations.REDIS_CPU_SATURATED,
+      REDIS_CACHE_MAX_AGE_MS,
+      'Redis CPU',
+    ],
+    [
+      cache.value.cloudwatchObservations.REDIS_MEMORY_SATURATED,
+      REDIS_CACHE_MAX_AGE_MS,
+      'Redis memory',
+    ],
+    [cache.value.cpuCreditObservedAt, EC2_CACHE_MAX_AGE_MS, 'EC2 CPU credit'],
+    [cache.value.appCpuObservedAt, EC2_CACHE_MAX_AGE_MS, 'EC2 CPU'],
+  ];
+  let staleError = null;
+  for (const [timestamp, maximumAge, label] of freshnessChecks) {
+    try {
+      assertCloudWatchMetricFresh(timestamp, now, maximumAge, label);
+    } catch (error) {
+      staleError = error;
+      break;
+    }
+  }
+  if (staleError) {
+    // CloudWatch publishes late now and then. The watchdog polls every few
+    // seconds but reads CloudWatch once a minute, so one late datapoint would
+    // otherwise fail three polls in a row from the same cached read. Re-read
+    // sooner, and fail only after the data has stayed stale for the grace
+    // period. The preflight passes no grace and stays strict.
+    cache.staleSince ??= now;
+    if (now - cache.collectedAt >= CLOUDWATCH_STALE_REFRESH_MS) {
+      cache.collectedAt = 0;
+    }
+    if (now - cache.staleSince >= staleGraceMs) throw staleError;
+  } else {
+    cache.staleSince = null;
+  }
   return {
     unhealthyTargets,
     ...cache.value,
@@ -342,6 +370,13 @@ function monitored(input, promise) {
     error.monitoringInput = input;
     const code = String(cause?.code || '').toUpperCase();
     error.monitoringErrorCode = /^[A-Z0-9_]{2,32}$/.test(code) ? code : null;
+    // Keep the cause out of artifacts but visible in the run's stderr log.
+    const detail = [cause?.name, cause?.message, cause?.cause?.code]
+      .filter(Boolean)
+      .join(': ')
+      .replace(/[^\x20-\x7e]/g, ' ')
+      .slice(0, 200);
+    process.stderr.write(`watchdog input ${input} failed: ${detail}\n`);
     throw error;
   });
 }
@@ -447,6 +482,7 @@ async function main() {
     redisEvictions: 0,
     monitoringFailures: 0,
     monitoringFailureCounts: {},
+    databaseProbeMisses: 0,
     lastMonitoringFailure: null,
     monitoringInputs: {
       application: config.isLocal
@@ -485,7 +521,8 @@ async function main() {
   let previousQueueDepth = null;
   let consecutive = {};
   let previousCloudWatchObservations = {};
-  const cloudwatchCache = { value: null, collectedAt: 0 };
+  const cloudwatchCache = { value: null, collectedAt: 0, staleSince: null };
+  const databaseProbe = { lastResult: null, failingSince: null };
 
   const finish = async (status, abortReason = null) => {
     if (state.finishedAt) return;
@@ -528,11 +565,39 @@ async function main() {
           ),
           monitored(
             'postgresql',
-            pool.query(
-              `SELECT numbackends::int AS connections,
+            pool
+              .query(
+                `SELECT numbackends::int AS connections,
                     current_setting('max_connections')::int AS maximum
              FROM pg_stat_database WHERE datname = current_database()`,
-            ),
+              )
+              .then(
+                (result) => {
+                  databaseProbe.failingSince = null;
+                  databaseProbe.lastResult = result;
+                  return result;
+                },
+                (cause) => {
+                  // A busy micro RDS instance sometimes misses the watchdog's
+                  // own 5s connect or query timeout while application writes
+                  // still succeed. Reuse the last connection count for a
+                  // short grace period instead of aborting on one stall.
+                  const now = Date.now();
+                  databaseProbe.failingSince ??= now;
+                  if (
+                    preflightOnly ||
+                    !databaseProbe.lastResult ||
+                    now - databaseProbe.failingSince >= DATABASE_PROBE_GRACE_MS
+                  ) {
+                    throw cause;
+                  }
+                  state.databaseProbeMisses += 1;
+                  process.stderr.write(
+                    `watchdog input postgresql missed a sample; reusing the previous one: ${String(cause?.message || cause).slice(0, 120)}\n`,
+                  );
+                  return databaseProbe.lastResult;
+                },
+              ),
           ),
           monitored('redis', redis.info()),
           monitored('load_generator_cpu', generatorCpuPercent()),
@@ -554,7 +619,9 @@ async function main() {
                   cpuCreditObservedAt: null,
                   cloudwatchObservations: {},
                 })
-              : collectAwsSample(cloudwatchCache),
+              : collectAwsSample(cloudwatchCache, {
+                  staleGraceMs: preflightOnly ? 0 : CLOUDWATCH_STALE_GRACE_MS,
+                }),
           ),
         ]);
         const requests = metricValue(snapshot, 'reservation_request_total');
@@ -805,6 +872,69 @@ async function main() {
           config.watchdogPollIntervalMs - (Date.now() - sampleStartedAt),
         ),
       );
+    }
+    if (
+      requiresIndependentCloudWatchCoverage(config) &&
+      !hasIndependentCloudWatchCoverage(
+        state.cloudwatchObservationCounts,
+        config.watchdogConsecutiveViolations,
+      )
+    ) {
+      // RDS/ElastiCache datapoints for the last minutes of the run are often
+      // published a few minutes after k6 stops. Keep reading CloudWatch for a
+      // bounded time and count only datapoints whose period overlaps the run.
+      const runEndedAt = Date.now();
+      const settleDeadline = runEndedAt + CLOUDWATCH_SETTLE_MS;
+      const lateConsecutive = {};
+      const lateThresholds = {
+        DATABASE_CPU_SATURATED: ['databaseCpuPercent', 'databaseCpuPercent'],
+        REDIS_CPU_SATURATED: ['redisCpuPercent', 'redisCpuPercent'],
+        REDIS_MEMORY_SATURATED: ['redisMemoryPercent', 'redisMemoryPercent'],
+      };
+      while (
+        Date.now() < settleDeadline &&
+        !hasIndependentCloudWatchCoverage(
+          state.cloudwatchObservationCounts,
+          config.watchdogConsecutiveViolations,
+        )
+      ) {
+        await sleep(CLOUDWATCH_SETTLE_POLL_MS);
+        cloudwatchCache.collectedAt = 0;
+        let awsSample;
+        try {
+          awsSample = await collectAwsSample(cloudwatchCache);
+        } catch {
+          continue;
+        }
+        const observations = awsSample.cloudwatchObservations;
+        const freshCodes = freshCloudWatchCodes(
+          previousCloudWatchObservations,
+          observations,
+        );
+        const runCodes = cloudWatchCodesOverlappingRun(
+          observations,
+          freshCodes,
+          state.startedAt,
+        ).filter((code) => Date.parse(observations[code]) < runEndedAt);
+        for (const code of freshCodes) {
+          previousCloudWatchObservations[code] = observations[code];
+        }
+        for (const code of runCodes) {
+          state.cloudwatchObservationCounts[code] += 1;
+          const [valueKey, thresholdKey] = lateThresholds[code];
+          const value = Number(awsSample[valueKey] || 0);
+          state.maxima[valueKey] = Math.max(state.maxima[valueKey] || 0, value);
+          lateConsecutive[code] =
+            value > state.thresholds[thresholdKey]
+              ? (lateConsecutive[code] || 0) + 1
+              : 0;
+          if (lateConsecutive[code] >= config.watchdogConsecutiveViolations) {
+            await finish('ABORTED', code);
+            process.exitCode = 2;
+            return;
+          }
+        }
+      }
     }
     if (
       requiresIndependentCloudWatchCoverage(config) &&

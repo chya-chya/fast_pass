@@ -61,7 +61,7 @@ async function readPm2Processes(): Promise<Pm2Process[]> {
   const result = await execFileAsync('pm2', ['jlist'], {
     encoding: 'utf8',
     maxBuffer: MAX_PM2_OUTPUT_BYTES,
-    timeout: 1500,
+    timeout: PM2_JLIST_TIMEOUT_MS,
   });
   if (Buffer.byteLength(result.stdout) > MAX_PM2_OUTPUT_BYTES) {
     throw new Error('PM2 process inventory is too large');
@@ -70,6 +70,50 @@ async function readPm2Processes(): Promise<Pm2Process[]> {
   if (!Array.isArray(parsed))
     throw new Error('PM2 process inventory is invalid');
   return parsed as Pm2Process[];
+}
+
+// Spawning `pm2 jlist` is a full Node CLI start and can take well over a
+// second on a small instance. Doing it inside each scrape made the exporter
+// answer 503 whenever it was slow. Poll in the background instead and serve
+// the latest inventory while it is fresh.
+const PM2_JLIST_TIMEOUT_MS = 8000;
+const PM2_POLL_INTERVAL_MS = 2000;
+export const PM2_INVENTORY_MAX_AGE_MS = 15000;
+
+export class Pm2InventoryCache {
+  private latest: { processes: Pm2Process[]; at: number } | null = null;
+  private inFlight: Promise<void> | null = null;
+
+  constructor(
+    private readonly read: () => Promise<Pm2Process[]> = readPm2Processes,
+    private readonly now: () => number = Date.now,
+  ) {}
+
+  refresh(): Promise<void> {
+    if (!this.inFlight) {
+      this.inFlight = this.read()
+        .then((processes) => {
+          this.latest = { processes, at: this.now() };
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          this.inFlight = null;
+        });
+    }
+    return this.inFlight;
+  }
+
+  async current(): Promise<Pm2Process[] | null> {
+    if (!this.fresh()) await this.refresh();
+    return this.fresh() ? this.latest!.processes : null;
+  }
+
+  private fresh(): boolean {
+    return (
+      this.latest !== null &&
+      this.now() - this.latest.at <= PM2_INVENTORY_MAX_AGE_MS
+    );
+  }
 }
 
 function metricsPort(): number {
@@ -81,14 +125,23 @@ function metricsPort(): number {
 }
 
 export async function startPm2MetricsExporter(): Promise<Server> {
+  const inventory = new Pm2InventoryCache();
+  void inventory.refresh();
+  const poller = setInterval(
+    () => void inventory.refresh(),
+    PM2_POLL_INTERVAL_MS,
+  );
+  poller.unref();
   const server = createServer((request, response) => {
     if (request.method !== 'GET' || request.url !== '/metrics') {
       response.writeHead(404, { 'Content-Type': 'text/plain' });
       response.end('not found\n');
       return;
     }
-    void readPm2Processes()
+    void inventory
+      .current()
       .then((processes) => {
+        if (!processes) throw new Error('PM2 inventory is stale');
         response.writeHead(200, {
           'Cache-Control': 'no-store',
           'Content-Type': 'text/plain; version=0.0.4; charset=utf-8',
@@ -100,6 +153,7 @@ export async function startPm2MetricsExporter(): Promise<Server> {
         response.end('metrics unavailable\n');
       });
   });
+  server.once('close', () => clearInterval(poller));
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
     server.listen(metricsPort(), '0.0.0.0', () => {

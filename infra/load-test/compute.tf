@@ -1,6 +1,7 @@
 resource "aws_ecr_repository" "app" {
   name                 = "${local.name}/app"
   image_tag_mutability = "IMMUTABLE"
+  force_delete         = var.ecr_force_delete
 
   image_scanning_configuration {
     scan_on_push = true
@@ -30,6 +31,7 @@ resource "aws_ecr_lifecycle_policy" "app" {
 resource "aws_ecr_repository" "runner" {
   name                 = "${local.name}/runner"
   image_tag_mutability = "IMMUTABLE"
+  force_delete         = var.ecr_force_delete
 
   image_scanning_configuration {
     scan_on_push = true
@@ -68,7 +70,7 @@ resource "aws_instance" "app" {
   monitoring                  = false
 
   credit_specification {
-    cpu_credits = "standard"
+    cpu_credits = var.app_cpu_credits
   }
 
   metadata_options {
@@ -133,8 +135,8 @@ resource "aws_instance" "load_generator" {
 
   ami           = data.aws_ami.al2023.id
   instance_type = var.load_generator_instance_type
-  # c7i-flex.large is offered in ap-northeast-2b/2d, not in the primary 2a subnet.
-  subnet_id                            = aws_subnet.public_secondary.id
+  # c7i-flex.large is not offered in every AZ (e.g. not in ap-northeast-2a).
+  subnet_id                            = local.load_generator_subnet_id
   vpc_security_group_ids               = [aws_security_group.load_generator.id]
   iam_instance_profile                 = aws_iam_instance_profile.load_generator.name
   associate_public_ip_address          = true
@@ -173,6 +175,10 @@ resource "aws_instance" "load_generator" {
   }
 
   lifecycle {
+    precondition {
+      condition     = local.load_generator_subnet_id != null
+      error_message = "Neither public subnet AZ offers the load generator instance type."
+    }
     precondition {
       condition     = local.runner_image_uri != null
       error_message = "runner_image_digest is required when enable_load_generator=true."

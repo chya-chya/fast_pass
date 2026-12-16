@@ -2,7 +2,7 @@
 
 import { readFile, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import pg from 'pg';
 import Redis from 'ioredis';
 
@@ -26,6 +26,29 @@ async function atomicWrite(filePath, value) {
     mode: 0o600,
   });
   await rename(temporary, filePath);
+}
+
+const OUTCOME_METRICS = Object.freeze([
+  'accepted',
+  'expected_conflict',
+  'unexpected_error',
+  'timeout',
+]);
+
+// smoke and consistency scenarios record each reservation attempt only through
+// its classified outcome (recordReservationOutcome), never through the
+// reservation_requests counter that capacity-vu adds. Count their attempts as
+// the sum of the outcome counters so a 1/1/1/1 smoke run is not a mismatch.
+export function expectedAttemptCount(scenario, summary) {
+  const count = (name) => Number(summary.metrics?.[name]?.values?.count || 0);
+  if (scenario === 'capacity-vu') return count('reservation_requests');
+  if (scenario === 'capacity-rps') {
+    return Number(summary.rpsLoad?.startedReservationRequests || 0);
+  }
+  if (['spike', 'soak'].includes(scenario)) {
+    return Number(summary.longRunLoad?.startedReservationRequests || 0);
+  }
+  return OUTCOME_METRICS.reduce((total, name) => total + count(name), 0);
 }
 
 function sleep(milliseconds) {
@@ -179,15 +202,7 @@ async function main() {
       [config.runId],
     );
     const databaseCounts = database.rows[0];
-    const expectedCount = Number(
-      config.scenario === 'capacity-vu'
-        ? summary.metrics?.reservation_requests?.values?.count || 0
-        : config.scenario === 'capacity-rps'
-          ? summary.rpsLoad?.startedReservationRequests || 0
-          : ['spike', 'soak'].includes(config.scenario)
-            ? summary.longRunLoad?.startedReservationRequests || 0
-            : summary.metrics?.reservation_requests?.values?.count || 0,
-    );
+    const expectedCount = expectedAttemptCount(config.scenario, summary);
     const reasons = [];
     if (!drained) reasons.push('DRAIN_TIMEOUT');
     if (queues.dlq !== 0 || Number(counters.dlq || 0) !== 0)
@@ -410,7 +425,12 @@ async function main() {
   }
 }
 
-main().catch((error) => {
-  process.stderr.write(`remote audit rejected: ${error.message}\n`);
-  process.exitCode = 1;
-});
+if (
+  process.argv[1] &&
+  import.meta.url === pathToFileURL(process.argv[1]).href
+) {
+  main().catch((error) => {
+    process.stderr.write(`remote audit rejected: ${error.message}\n`);
+    process.exitCode = 1;
+  });
+}
