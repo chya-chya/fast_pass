@@ -134,6 +134,15 @@
 | `OTEL_EXPORTER_OTLP_ENDPOINT`        | tracing 활성화 시 `http://localhost:4318`                                             | 의도하지 않은 로컬 collector 또는 누락된 collector를 선택할 수 있음                                                             | 테스트 profile에 endpoint identity와 tracing on/off를 명시               |
 | monitoring targets                   | `APP_TARGET=app:3000`, `PM2_METRICS_TARGET=app:9615`; 앱 exporter는 9209 설정         | target 불일치로 지표가 누락돼도 부하 결과만 남을 수 있음                                                                        | 필수 metric scrape preflight 실패 시 qualification 중단                  |
 
+## 12단계 원격 검증 이후 갱신 (2026-12-16)
+
+이 문서의 감사표는 2026-09-28 기준 정적 감사로 그대로 둔다. 2026-12-15 승인 원격 실행 `auto-202612150654`의 결과와 기존 주장 재판정은 [PHASE12_RESULTS.md](./PHASE12_RESULTS.md)에 기록했다. 요약하면 다음과 같다.
+
+- 100 RPS(승인 상한) 180초 × 3회, 110 RPS 30초 spike, 65 RPS 60분 soak를 통과했다. 3,000 RPS·500+ VU·2,000 VU 주장은 계속 사용하지 않는다.
+- `201` 접수와 DB 영속화를 분리해 측정했고, 11개 Run에서 drain 후 접수 ID와 DB 저장 ID가 일치했다(중복 0). 500명 단일 좌석 수치는 원격 실행하지 않았으므로 계속 사용하지 않는다.
+- JWT DB Read 90%, Redis RTT 1/100은 측정하지 않아 판정이 바뀌지 않는다.
+- 기준선이 없으므로 개선율 문장은 계속 보류한다.
+
 ## 즉시 보류할 주장과 다음 단계 영향
 
 다음 표현은 새 원본 결과가 생길 때까지 성과 수치로 사용하지 않는다.

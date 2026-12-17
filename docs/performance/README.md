@@ -11,6 +11,8 @@
 - [7단계 큐 내구성 검증](./QUEUE_DURABILITY.md): DB 실패와 worker 중단 경계의 메시지 보존·복구 가능성, `NO_GO` 판정과 설계 대안을 기록한다.
 - [성능 관측 방법론](./METHODOLOGY.md): 예약·Redis Streams·DB 영속화·Node/PM2 지표의 의미, PromQL과 집계 규칙을 기록한다.
 - [8단계 검증 기록](./PHASE8_VERIFICATION.md): Run 시간창 앱 metric 수집과 격리 request→enqueue→DB persistence 통합 검증 근거를 기록한다.
+- [12단계 결과 분석](./PHASE12_RESULTS.md): AWS 격리 환경 원격 부하 테스트 11개 Run의 결과, 3회 반복 재현성, 병목, 기존 주장 재판정과 실패 실험을 기록한다.
+- [포트폴리오 반영 문안](./PORTFOLIO_UPDATE.md): 검증된 결과만으로 쓴 포트폴리오·Obsidian 복사용 문안이다.
 
 ## 권장 진행 순서
 
