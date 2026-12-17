@@ -49,6 +49,28 @@ test('builds the approved candidate sequence with three 100 percent confirmation
   }
 });
 
+test('builds a 300 RPS matrix scaled the way the auto-run controller scales it', async () => {
+  const value = await approval();
+  const rps = 300;
+  Object.assign(value.execution, {
+    stableRps: rps,
+    rpsExploreStages: [rps / 4, rps / 2, (rps * 3) / 4, rps],
+    rpsRequestBudget: rps * 200,
+    preAllocatedVus: rps,
+    maxVus: Math.min(rps * 5, rps * 3 + 200),
+    spikeBaselineRps: (rps * 65) / 100,
+    spikePeakRps: (rps * 110) / 100,
+  });
+  const matrix = buildRemoteExecutionMatrix(
+    value,
+    new Date('2099-01-01T00:01:00Z'),
+  );
+  const confirmations = matrix.filter((run) => run.purpose === 'CONFIRM-100');
+  assert.equal(confirmations.length, 3);
+  assert.ok(confirmations.every((run) => run.env.RPS_RATE === '300'));
+  assert.ok(confirmations.every((run) => run.env.SEAT_COUNT === '60000'));
+});
+
 test('rejects matrix values that exceed explicit approval caps', async () => {
   const value = await approval();
   value.execution.stableRps = value.limits.maxRps + 1;

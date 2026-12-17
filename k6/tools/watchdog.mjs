@@ -11,7 +11,9 @@ import Redis from 'ioredis';
 import { loadConfig } from '../lib/config.js';
 import {
   calculateLinuxCpuPercent,
+  calculateProcessCpuPercent,
   parseLinuxCpuCounters,
+  parseLinuxProcessCpuTicks,
 } from '../lib/linux-cpu.js';
 import {
   assertCloudWatchMetricFresh,
@@ -87,11 +89,38 @@ async function atomicWrite(filePath, value) {
   await rename(temporary, filePath);
 }
 
-async function generatorCpuPercent() {
-  const first = parseLinuxCpuCounters(await readFile('/proc/stat', 'utf8'));
-  await sleep(250);
-  const second = parseLinuxCpuCounters(await readFile('/proc/stat', 'utf8'));
-  return calculateLinuxCpuPercent(first, second);
+const GENERATOR_CPU_FIRST_WINDOW_MS = 1_000;
+
+async function readGeneratorCpuCounters(pid) {
+  const [host, processStat] = await Promise.all([
+    readFile('/proc/stat', 'utf8'),
+    readFile(`/proc/${pid}/stat`, 'utf8'),
+  ]);
+  return {
+    host: parseLinuxCpuCounters(host),
+    processTicks: parseLinuxProcessCpuTicks(processStat),
+  };
+}
+
+// The saturation signal is the k6 process's share of the generator over the
+// whole interval since the previous sample. A short host-wide window taken
+// while the watchdog itself scrapes every exporter mostly measured the
+// watchdog, so host CPU is kept only as a reference value.
+function createGeneratorCpuSampler(pid) {
+  let previous = null;
+  return async () => {
+    if (!previous) {
+      previous = await readGeneratorCpuCounters(pid);
+      await sleep(GENERATOR_CPU_FIRST_WINDOW_MS);
+    }
+    const current = await readGeneratorCpuCounters(pid);
+    const result = {
+      k6Percent: calculateProcessCpuPercent(previous, current),
+      hostPercent: calculateLinuxCpuPercent(previous.host, current.host),
+    };
+    previous = current;
+    return result;
+  };
 }
 
 async function awsJson(region, args) {
@@ -393,6 +422,7 @@ async function main() {
   }
   const k6Pid = Number(rawPid);
   process.kill(k6Pid, 0);
+  const generatorCpuSample = createGeneratorCpuSampler(k6Pid);
 
   const pool = new Pool({
     connectionString: process.env.AUDIT_DATABASE_URL,
@@ -460,6 +490,7 @@ async function main() {
       databaseConnectionRatio: 0,
       eventLoopLagMs: 0,
       generatorCpuPercent: 0,
+      generatorHostCpuPercent: 0,
       queueDepth: 0,
       rssBytes: 0,
       heapBytes: 0,
@@ -552,7 +583,7 @@ async function main() {
           snapshot,
           databaseResult,
           redisInfo,
-          cpuPercent,
+          generatorCpu,
           pm2Snapshots,
           awsSample,
         ] = await Promise.all([
@@ -600,7 +631,7 @@ async function main() {
               ),
           ),
           monitored('redis', redis.info()),
-          monitored('load_generator_cpu', generatorCpuPercent()),
+          monitored('load_generator_cpu', generatorCpuSample()),
           monitored(
             'pm2_exporters',
             config.isLocal ? Promise.resolve([]) : collectPm2Snapshots(),
@@ -725,9 +756,14 @@ async function main() {
           state.maxima.eventLoopLagMs,
           eventLoopLagMs,
         );
+        const cpuPercent = generatorCpu.k6Percent;
         state.maxima.generatorCpuPercent = Math.max(
           state.maxima.generatorCpuPercent,
           cpuPercent,
+        );
+        state.maxima.generatorHostCpuPercent = Math.max(
+          state.maxima.generatorHostCpuPercent,
+          generatorCpu.hostPercent,
         );
         state.maxima.queueDepth = Math.max(state.maxima.queueDepth, queueDepth);
         state.maxima.rssBytes = Math.max(state.maxima.rssBytes, rssBytes);
@@ -768,6 +804,7 @@ async function main() {
           databaseConnectionRatio,
           eventLoopLagMs,
           generatorCpuPercent: cpuPercent,
+          generatorHostCpuPercent: generatorCpu.hostPercent,
           queueDepth,
           rssBytes,
           heapBytes,

@@ -161,7 +161,18 @@ k6/prepare-remote-approval \
 # 새로 띄운 t3는 standard 모드에서 CPU 크레딧이 0부터 시작해 watchdog의
 # APP_CPU_CREDIT_LOW로 첫 Run부터 거부된다. 앱 서버를 unlimited 모드로 띄웠으므로
 # 크레딧 고갈에 따른 스로틀링이 없고, 크레딧 잔량 기준은 의미가 없어 0으로 둔다.
-jq '.abort.minimumCpuCreditBalance = 0' "${approval_file}" >"${approval_file}.tmp"
+# STABLE_RPS(기본 100)에 맞춰 탐색 단계, 요청 예산, VU 할당과 spike 부하를 같은 비율로 키운다.
+# 기본값 100이면 기존 승인서 예시와 같은 값이 된다.
+jq --argjson rps "${STABLE_RPS:-100}" '
+  .abort.minimumCpuCreditBalance = 0
+  | .execution.stableRps = $rps
+  | .execution.rpsExploreStages = [$rps / 4, $rps / 2, $rps * 3 / 4, $rps]
+  | .execution.rpsRequestBudget = $rps * 200
+  | .execution.preAllocatedVus = $rps
+  | .execution.maxVus = ([$rps * 5, $rps * 3 + 200] | min)
+  | .execution.spikeBaselineRps = ($rps * 65 / 100)
+  | .execution.spikePeakRps = ($rps * 110 / 100)
+' "${approval_file}" >"${approval_file}.tmp"
 chmod 0600 "${approval_file}.tmp"
 mv "${approval_file}.tmp" "${approval_file}"
 k6/publish-remote-approval --file "${approval_file}" --publish | tee "${state_dir}/published.json"

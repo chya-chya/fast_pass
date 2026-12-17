@@ -16,6 +16,10 @@ import {
   estimateSpikeRequests,
 } from './endurance.js';
 
+// One RPS run (for example 300 RPS for 180 seconds) needs one unique seat per
+// request. The approval's maxRequests and fixture limits still bound it.
+const RPS_REQUEST_BUDGET_MAX = 200000;
+
 export const CONFIG_DEFAULTS = Object.freeze({
   baseUrl: 'http://127.0.0.1:3000',
   rps: 1,
@@ -466,7 +470,7 @@ export function loadConfig(
           rpsRequiredRequestBudget,
         ),
         1,
-        25000,
+        RPS_REQUEST_BUDGET_MAX,
         errors,
       )
     : 0;
@@ -1006,7 +1010,13 @@ export function loadConfig(
         ? loadRequestBudget
         : defaults.seatCount,
     1,
-    longRunScenario ? 100000000 : capacityScenario ? 25000 : 100,
+    longRunScenario
+      ? 100000000
+      : capacityRpsScenario
+        ? RPS_REQUEST_BUDGET_MAX
+        : capacityScenario
+          ? 25000
+          : 100,
     errors,
   );
   const fixtureRequestBudget = capacityVuScenario
