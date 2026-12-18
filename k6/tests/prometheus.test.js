@@ -78,3 +78,29 @@ test('preserves the PM2 inventory metrics required by the remote watchdog', () =
     ['pm2_scrape_up', 'pm2_up', 'pm2_restarts'],
   );
 });
+
+test('splits worker stage time by stage without requiring the metric', () => {
+  const stage = (name, fast, slow) => [
+    `reservation_worker_stage_seconds_bucket{stage="${name}",le="0.01",${labels}} ${fast}`,
+    `reservation_worker_stage_seconds_bucket{stage="${name}",le="1",${labels}} ${fast + slow}`,
+    `reservation_worker_stage_seconds_bucket{stage="${name}",le="+Inf",${labels}} ${fast + slow}`,
+    `reservation_worker_stage_seconds_sum{stage="${name}",${labels}} ${fast * 0.005 + slow * 0.5}`,
+    `reservation_worker_stage_seconds_count{stage="${name}",${labels}} ${fast + slow}`,
+  ];
+  const start = parsePrometheusSnapshot(
+    [...stage('claim', 0, 0), ...stage('db_transaction', 0, 0)].join('\n'),
+  );
+  const end = parsePrometheusSnapshot(
+    [...stage('claim', 10, 0), ...stage('db_transaction', 2, 8)].join('\n'),
+  );
+  const result = summarizePrometheusWindow(start, end);
+  assert.equal(result.workerStageSeconds.claim.count, 10);
+  assert.equal(result.workerStageSeconds.claim.p95UpperBound, 0.01);
+  assert.equal(result.workerStageSeconds.db_transaction.count, 10);
+  assert.equal(result.workerStageSeconds.db_transaction.p95UpperBound, 1);
+  assert.equal(result.workerStageSeconds.finalize.count, null);
+  assert.equal(
+    result.missingMetrics.includes('reservation_worker_stage_seconds'),
+    false,
+  );
+});

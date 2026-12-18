@@ -26,7 +26,17 @@ export const PM2_METRIC_NAMES = Object.freeze([
   'pm2_scrape_up',
 ]);
 
+// Optional: absent from older images and before the first processed message,
+// so it is collected when present but never reported as a missing metric.
+const WORKER_STAGE_HISTOGRAM = 'reservation_worker_stage_seconds';
+export const WORKER_STAGES = Object.freeze([
+  'claim',
+  'db_transaction',
+  'finalize',
+]);
+
 const HISTOGRAM_NAMES = new Set([
+  WORKER_STAGE_HISTOGRAM,
   'reservation_persistence_latency_seconds',
   'reservation_scheduler_batch_size',
   'reservation_scheduler_batch_duration_seconds',
@@ -170,6 +180,30 @@ function histogramWindow(start, end, name) {
   };
 }
 
+function withStageOnly(snapshot, stage) {
+  return {
+    ...snapshot,
+    series: snapshot.series.filter(
+      (item) =>
+        !item.name.startsWith(WORKER_STAGE_HISTOGRAM) ||
+        item.labels.stage === stage,
+    ),
+  };
+}
+
+function workerStageWindows(start, end) {
+  return Object.fromEntries(
+    WORKER_STAGES.map((stage) => [
+      stage,
+      histogramWindow(
+        withStageOnly(start, stage),
+        withStageOnly(end, stage),
+        WORKER_STAGE_HISTOGRAM,
+      ),
+    ]),
+  );
+}
+
 function missingMetrics(snapshot) {
   return APP_METRIC_NAMES.filter((name) => {
     if (HISTOGRAM_NAMES.has(name)) {
@@ -208,6 +242,7 @@ export function summarizePrometheusWindow(start, end) {
       'reservation_scheduler_batch_duration_seconds',
     ),
   };
+  const workerStageSeconds = workerStageWindows(start, end);
   const resets =
     requests.resetDetected ||
     outcomes.resetDetected ||
@@ -242,6 +277,7 @@ export function summarizePrometheusWindow(start, end) {
       retryScanComplete: gauge(end, 'reservation_queue_retry_scan_complete'),
     },
     histograms,
+    workerStageSeconds,
     process: {
       rssBytesSum: gauge(end, 'process_resident_memory_bytes', 'sum'),
       rssBytesMax: gauge(end, 'process_resident_memory_bytes'),
