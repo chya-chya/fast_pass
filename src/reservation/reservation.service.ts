@@ -33,6 +33,7 @@ import {
 import {
   ReservationLuaResult,
   ReservationMetricsService,
+  WorkerStage,
 } from './reservation-metrics.service';
 
 interface ReservationQueueData extends TrackedReservationData {
@@ -448,6 +449,7 @@ export class ReservationService {
     let message: ClaimedReservationMessage | null = null;
     let data: ReservationQueueData | undefined;
     let transactionCommitted = false;
+    const claimStartedAt = process.hrtime.bigint();
     try {
       message = await this.testRunTracker.claimNext();
       if (!message) return false; // Queue empty
@@ -476,9 +478,11 @@ export class ReservationService {
       data = this.parseQueueData(message);
       const { userId, seatId, id, reservedAt, runId, requestId } = data;
       await this.testRunTracker.markProcessingStarted(message, data);
+      this.observeWorkerStage('claim', claimStartedAt);
       const stopClaimHeartbeat =
         this.testRunTracker.startClaimHeartbeat(message);
 
+      const transactionStartedAt = process.hrtime.bigint();
       try {
         await this.prisma.$transaction(async (tx) => {
           const existing = await tx.reservation.findUnique({
@@ -560,12 +564,15 @@ export class ReservationService {
           throw new PermanentQueueMessageError('IDEMPOTENCY_CONFLICT');
         }
       } finally {
+        this.observeWorkerStage('db_transaction', transactionStartedAt);
         await stopClaimHeartbeat();
       }
       transactionCommitted = true;
       this.reservationMetrics?.observePersistenceLatency(message.streamId);
 
+      const finalizeStartedAt = process.hrtime.bigint();
       await this.testRunTracker.markSuccess(message, data);
+      this.observeWorkerStage('finalize', finalizeStartedAt);
       console.log(`Processed reservation ${id} for seat ${seatId}`);
       this.processedCounter.labels('success').inc();
       return true; // Processed one
@@ -603,6 +610,13 @@ export class ReservationService {
       }
       return false;
     }
+  }
+
+  private observeWorkerStage(stage: WorkerStage, startedAt: bigint): void {
+    this.reservationMetrics?.observeWorkerStage(
+      stage,
+      Number(process.hrtime.bigint() - startedAt) / 1_000_000_000,
+    );
   }
 
   private parseQueueData(

@@ -6,6 +6,13 @@ resource "aws_db_subnet_group" "this" {
 resource "aws_db_parameter_group" "postgres" {
   name   = "${local.name}-postgres16"
   family = "postgres16"
+
+  # Query statistics for diagnosing slow persistence. Applied at creation.
+  parameter {
+    name         = "shared_preload_libraries"
+    value        = "pg_stat_statements"
+    apply_method = "pending-reboot"
+  }
 }
 
 resource "aws_db_instance" "postgres" {

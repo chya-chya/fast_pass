@@ -4,6 +4,7 @@ import {
   Logger,
   OnModuleDestroy,
   OnModuleInit,
+  Optional,
 } from '@nestjs/common';
 import { InjectMetric } from '@willsoto/nestjs-prometheus';
 import Redis from 'ioredis';
@@ -13,6 +14,8 @@ import {
   RESERVATION_DLQ_STREAM,
   RESERVATION_STREAM,
 } from './test-run-tracker.service';
+
+export type WorkerStage = 'claim' | 'db_transaction' | 'finalize';
 
 export type ReservationRequestOutcome =
   | 'accepted'
@@ -69,6 +72,9 @@ export class ReservationMetricsService
     private readonly queueCollectionUp: Gauge<string>,
     @InjectMetric('reservation_queue_retry_scan_complete')
     private readonly retryScanComplete: Gauge<string>,
+    @Optional()
+    @InjectMetric('reservation_worker_stage_seconds')
+    private readonly workerStage?: Histogram<string>,
   ) {}
 
   async onModuleInit(): Promise<void> {
@@ -124,6 +130,12 @@ export class ReservationMetricsService
       return;
     }
     this.persistenceLatency.observe((now - enqueuedAt) / 1000);
+  }
+
+  // Splits one message's persistence time into Redis claim, the database
+  // transaction and Redis finalization, so a slow drain shows where it waits.
+  observeWorkerStage(stage: WorkerStage, durationSeconds: number): void {
+    this.workerStage?.labels(stage).observe(Math.max(durationSeconds, 0));
   }
 
   observeSchedulerBatch(processed: number, durationSeconds: number): void {
