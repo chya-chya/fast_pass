@@ -9,7 +9,8 @@
 # 선택 환경 변수
 #   NOTIFY_EMAIL   완료·실패 알림을 받을 이메일 (구독 확인 메일을 한 번 눌러야 한다)
 #   MAX_HOURS      컨트롤러가 테스트를 진행할 수 있는 최대 시간 (기본 10, 8~20)
-#   GIT_REF        실행할 브랜치 (기본 auto-load-test)
+#   GIT_REF        실행할 브랜치 (기본 main)
+#   STABLE_RPS     확정 부하 기준 RPS (기본 100, 100~1000 사이 20의 배수). 탐색·확정·spike·soak가 이 값에 비례한다.
 #   OWNER          승인서에 기록할 책임자 (기본 chya-chya)
 #   REGION         실행 리전 (기본: CloudShell의 현재 리전)
 set -Eeuo pipefail
@@ -21,8 +22,9 @@ case "${REGION}" in
 esac
 export AWS_REGION="${REGION}" AWS_DEFAULT_REGION="${REGION}" AWS_PAGER=''
 REPO_URL='https://github.com/chya-chya/fast_pass.git'
-GIT_REF="${GIT_REF:-auto-load-test}"
+GIT_REF="${GIT_REF:-main}"
 MAX_HOURS="${MAX_HOURS:-10}"
+STABLE_RPS="${STABLE_RPS:-100}"
 OWNER="${OWNER:-chya-chya}"
 NOTIFY_EMAIL="${NOTIFY_EMAIL:-}"
 PREFIX='fast-pass-auto'
@@ -33,6 +35,8 @@ die() { printf '\n중단: %s\n' "$*" >&2; exit 1; }
 
 [[ "${MAX_HOURS}" =~ ^[0-9]+$ && "${MAX_HOURS}" -ge 8 && "${MAX_HOURS}" -le 20 ]] \
   || die 'MAX_HOURS는 8~20 사이 정수여야 합니다.'
+[[ "${STABLE_RPS}" =~ ^[0-9]+$ && "${STABLE_RPS}" -ge 100 && "${STABLE_RPS}" -le 1000 && $((STABLE_RPS % 20)) -eq 0 ]] \
+  || die 'STABLE_RPS는 100~1000 사이 20의 배수여야 합니다.'
 for tool in aws git jq zip; do command -v "${tool}" >/dev/null || die "${tool} 명령이 없습니다 (CloudShell에서 실행하세요)."; done
 
 account_id="$(aws sts get-caller-identity --query Account --output text)"
@@ -196,6 +200,7 @@ REPO_URL=${REPO_URL}
 RESULTS_BUCKET=${results_bucket}
 TOPIC_ARN=${topic_arn}
 MAX_HOURS=${MAX_HOURS}
+STABLE_RPS=${STABLE_RPS}
 OWNER=${OWNER}
 NOTIFY_EMAIL=${NOTIFY_EMAIL}
 KILL_SCHEDULE=${PREFIX}-killswitch-${run_id}

@@ -347,6 +347,44 @@ test('accepts a bounded reduced local RPS exploration profile', () => {
   assert.equal(config.durationMs, 9000);
 });
 
+test('accepts a remote 300 RPS confirmation budget above the old 25000 cap', () => {
+  const config = loadConfig(
+    validEnvironment({
+      BASE_URL: 'http://internal-fast-pass.ap-southeast-2.elb.amazonaws.com',
+      ALLOW_REMOTE_LOAD: 'true',
+      REMOTE_APPROVAL_MANIFEST: 'approval.json',
+      REMOTE_APPROVAL_VERIFIED: 'true',
+      TEST_ENVIRONMENT: 'remote-disposable',
+      EXPECTED_DB_TLS_MODE: 'require',
+      EXPECTED_REDIS_TLS_MODE: 'require',
+      SCENARIO: 'capacity-rps',
+      RUN_ID: 'rps-300-remote',
+      VU: undefined,
+      RPS: undefined,
+      DURATION: undefined,
+      RPS_TEST_PROFILE: 'confirm-100',
+      CAPACITY_PROFILE: 'unique-seat',
+      RPS_RATE: '300',
+      RPS_PRE_ALLOCATED_VUS: '300',
+      RPS_MAX_VUS: '1100',
+      RPS_REQUEST_BUDGET: '60000',
+      USER_COUNT: '1100',
+      SEAT_COUNT: '60000',
+      FIXTURE_SEED_MODE: 'chunked-bulk',
+      FIXTURE_MAX_USERS: '10000',
+      FIXTURE_MAX_SEATS: '1500000',
+      FIXTURE_MAX_DATABASE_ROWS: '3500000',
+      FIXTURE_MAX_DATABASE_BYTES: '2147483648',
+      FIXTURE_MAX_REDIS_BYTES: '1073741824',
+      FIXTURE_MAX_STORAGE_BYTES: '2147483648',
+    }),
+    { requireExecution: true },
+  );
+  assert.equal(config.rpsRequestBudget, 60000);
+  assert.equal(config.seatCount, 60000);
+  assert.ok(config.rpsRequiredRequestBudget <= 60000);
+});
+
 test('rejects non-second time units and invalid RPS VU allocation', () => {
   assert.throws(
     () =>

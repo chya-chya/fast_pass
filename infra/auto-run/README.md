@@ -9,9 +9,11 @@
 3. 다음 두 줄을 붙여 넣습니다. 알림 메일이 필요 없으면 `NOTIFY_EMAIL=...` 부분을 빼도 됩니다.
 
 ```sh
-curl -fsSLO https://raw.githubusercontent.com/chya-chya/fast_pass/auto-load-test/infra/auto-run/bootstrap.sh
+curl -fsSLO https://raw.githubusercontent.com/chya-chya/fast_pass/main/infra/auto-run/bootstrap.sh
 NOTIFY_EMAIL=you@example.com bash bootstrap.sh
 ```
+
+확정 부하를 바꾸려면 `STABLE_RPS=300 bash bootstrap.sh`처럼 실행합니다(기본 100, 100~1000 사이 20의 배수). 탐색 단계, 확정 50·75·100%, spike(65%→110%), soak(65%)와 요청 예산·VU 할당이 같은 비율로 커집니다. 다른 브랜치를 실행하려면 `GIT_REF`를 지정합니다.
 
 마지막에 실행 ID와 결과 위치가 출력되면 CloudShell을 닫아도 됩니다. 알림 메일을 지정했다면 AWS가 보낸 구독 확인 메일의 **Confirm subscription** 을 한 번 눌러야 완료·실패 메일을 받습니다.
 
