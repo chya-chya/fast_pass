@@ -24,6 +24,7 @@ AWS 무인 실행(`infra/auto-run`)으로 12단계 부하 테스트를 돌리면
 | 12 | 로컬 측정 | 발생기 CPU 77~100% | watchdog이 자기 수집과 동시에 host 전체 CPU를 잼 (확인) | k6 프로세스 CPU만 측정 |
 | 13 | auto-202612170651 | 300 RPS soak 75초 만에 `QUEUE_DEPTH_HIGH` | 처리율 저하, 원인 불명 | 진단 지표 추가 + soak 전 DB 정리 |
 | 14 | auto-202612180425 | 300 RPS soak 7.5분 만에 `QUEUE_DEPTH_HIGH` | 좌석 동기화 쿼리가 쉬지 않고 실행되며 DB를 점유 (확인) | 클러스터 단위 5초 1회 + COUNT(*) |
+| 15 | auto-202612210644 | soak 약 30분 만에 중단, 이후 정리 단계가 4시간 넘게 멈춘 듯 보임 | Seat 삭제 시 FK 검사가 Reservation 전체를 훑음, seatId 일반 인덱스 없음 (확인, **앱 스키마 문제**) | `Reservation(seatId)` 인덱스 추가 |
 
 ## 상세
 
@@ -97,3 +98,16 @@ AWS 무인 실행(`infra/auto-run`)으로 12단계 부하 테스트를 돌리면
   - 값이 바뀐 공연만 UPDATE.
 - 함께 발견한 기록 누락: worker 단계 히스토그램과 DB 정리 결과가 결과 파일에 남지 않았다. 원격 audit이 server-metrics를 watchdog 요약만으로 만들기 때문이었다. watchdog이 첫·마지막 앱 지표로 단계 히스토그램을 계산하고, db-settle 결과를 `server-metrics.database.settle`에 넣도록 수정했다.
 - DB 정리 단계(PR #8)의 효과는 이 누락 때문에 이번 실행으로는 확인하지 못했다.
+
+### 15. soak 후 정리 단계 4시간 정체 — Reservation.seatId 인덱스 없음 (auto-202612210644)
+- 증상: 1~10번 PASS. soak는 약 30분 동안 버텼다. 큐는 대부분 한 자릿수에서 수십 건이었지만 가끔 수천 건까지 튀었고, 마지막에 10,367건으로 중단됐다(soak 진단은 결과 파일이 나온 뒤 추가 예정). 그런데 중단 후 4시간이 지나도 실행이 끝나지 않았다.
+- 근거:
+  - 발생기의 `cleanup.mjs`가 3시간 56분째 실행 중이었다.
+  - `pg_stat_activity`에서 정리 트랜잭션 하나가 3시간 57분째 열려 있었고, `DELETE FROM "Seat" WHERE id = ANY(...)`를 청크 단위로 계속 실행하고 있었다(청크 하나에 약 20초). 앱의 만료 처리 UPDATE는 이 트랜잭션에 막혀 같은 시간 동안 대기했다.
+- 원인 (확인):
+  - Seat 행을 지우면 PostgreSQL이 `Reservation.seatId` 외래 키를 검사한다. 이 검사는 `seatId`로 Reservation을 찾는다.
+  - `seatId` 인덱스는 `Reservation_active_seat_key` 하나뿐인데, `status IN ('PENDING','CONFIRMED')` 조건이 붙은 부분 인덱스다. FK 검사 쿼리에는 이 조건이 없어서 부분 인덱스를 쓸 수 없다. 원래 있던 일반 unique 인덱스는 재예매 기능(2026-10) 때 지웠다.
+  - 그래서 좌석 하나를 지울 때마다 Reservation 테이블 전체를 훑었다. 77만 좌석이면 77만 번이다.
+  - 로컬 측정(예약 3.6만 건): 좌석 1,000개 삭제의 FK 검사가 인덱스 없이 2,495ms, 인덱스를 추가하면 5ms였다.
+- 영향: 부하 테스트 정리뿐 아니라 실제 서비스에서도 좌석이나 공연을 지울 때 같은 일이 생긴다. 앞선 soak 중단 실행(#14)에서 중단 후 끝날 때까지 1시간 40분이 걸린 것도 같은 원인으로 보인다(추정).
+- 조치: `Reservation(seatId)` 일반 인덱스를 추가했다(`CREATE INDEX CONCURRENTLY`, 마이그레이션 20261221130000).
