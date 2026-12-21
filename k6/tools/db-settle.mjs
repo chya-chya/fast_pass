@@ -6,6 +6,10 @@
 // until autovacuum is idle. This never fails the run: problems are reported
 // and the run continues, because the watchdog still guards the load itself.
 
+import { rename, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
 import pg from 'pg';
 
 import { loadConfig } from '../lib/config.js';
@@ -16,6 +20,10 @@ import {
 } from '../lib/db-settle.js';
 
 const { Pool } = pg;
+const repositoryRoot = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  '../..',
+);
 const POLL_MS = 10_000;
 const REQUIRED_QUIET_POLLS = 3;
 
@@ -76,6 +84,20 @@ async function main() {
     report.elapsedSeconds = (Date.now() - startedAt) / 1000;
     await pool.end().catch(() => undefined);
     process.stdout.write(`database settle: ${JSON.stringify(report)}\n`);
+    // Kept beside the watchdog output so the audit can archive it with the
+    // run's server metrics.
+    const target = path.join(
+      repositoryRoot,
+      config.resultDir,
+      '.db-settle.json.tmp',
+    );
+    await writeFile(`${target}.partial`, `${JSON.stringify(report, null, 2)}\n`)
+      .then(() => rename(`${target}.partial`, target))
+      .catch((error) =>
+        process.stderr.write(
+          `database settle report was not saved: ${String(error?.message || error)}\n`,
+        ),
+      );
   }
 }
 

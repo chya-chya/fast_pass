@@ -136,6 +136,7 @@ async function summarize(directory) {
         server?.app?.summary?.workerStageSeconds ??
         server?.app?.workerStageSeconds ??
         null,
+      databaseSettle: server?.database?.settle ?? null,
       pm2Restarts: server?.pm2?.processRestarts ?? null,
       watchdog: server?.watchdog
         ? {

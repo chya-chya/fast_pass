@@ -204,6 +204,11 @@ function workerStageWindows(start, end) {
   );
 }
 
+// Worker stage latency between two snapshots of the same worker fleet.
+export function summarizeWorkerStages(start, end) {
+  return workerStageWindows(start, end);
+}
+
 function missingMetrics(snapshot) {
   return APP_METRIC_NAMES.filter((name) => {
     if (HISTOGRAM_NAMES.has(name)) {

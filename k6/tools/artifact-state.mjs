@@ -166,6 +166,7 @@ async function getPaths(config) {
       '.app-metrics-baseline.json.tmp',
     ),
     watchdogTemp: path.join(resultDirectory, '.watchdog.json.tmp'),
+    settleTemp: path.join(resultDirectory, '.db-settle.json.tmp'),
     reportTemp: path.join(resultDirectory, '.report.md.tmp'),
     report: path.join(resultDirectory, 'report.md'),
     checksums: path.join(resultDirectory, 'checksums.sha256'),
@@ -483,6 +484,7 @@ export async function markIncomplete(config, execution, statusReason) {
     paths.metricsTemp,
     paths.metricsBaselineTemp,
     paths.watchdogTemp,
+    paths.settleTemp,
     paths.reportTemp,
   ]) {
     try {
@@ -584,6 +586,9 @@ export async function finalizeArtifacts(config, execution, statusReason) {
       if (!error || error.code !== 'ENOENT') throw error;
     }),
     unlink(paths.watchdogTemp).catch((error) => {
+      if (!error || error.code !== 'ENOENT') throw error;
+    }),
+    unlink(paths.settleTemp).catch((error) => {
       if (!error || error.code !== 'ENOENT') throw error;
     }),
     unlink(paths.reportTemp),

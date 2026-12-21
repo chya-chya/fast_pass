@@ -41,6 +41,7 @@ import {
   collectApplicationSnapshot,
   collectPm2Snapshots,
 } from './metrics-source.mjs';
+import { summarizeWorkerStages } from '../lib/prometheus.js';
 
 const { Pool } = pg;
 const execFileAsync = promisify(execFile);
@@ -536,6 +537,7 @@ async function main() {
     monitoringFailureCounts: {},
     databaseProbeMisses: 0,
     databaseActivity: emptyDatabaseActivityTotals(),
+    workerStageSeconds: null,
     databaseStatements: null,
     lastMonitoringFailure: null,
     monitoringInputs: {
@@ -625,9 +627,20 @@ async function main() {
       return null;
     }
   };
+  const applicationWindow = { first: null, last: null };
   const finish = async (status, abortReason = null) => {
     if (state.finishedAt) return;
     await captureTopStatements();
+    if (applicationWindow.first && applicationWindow.last) {
+      try {
+        state.workerStageSeconds = summarizeWorkerStages(
+          applicationWindow.first,
+          applicationWindow.last,
+        );
+      } catch {
+        state.workerStageSeconds = null;
+      }
+    }
     state.status = status;
     state.abortReason = abortReason;
     state.finishedAt = new Date().toISOString();
@@ -726,6 +739,10 @@ async function main() {
                 }),
           ),
         ]);
+        if (!preflightOnly) {
+          applicationWindow.first ??= snapshot;
+          applicationWindow.last = snapshot;
+        }
         const requests = metricValue(snapshot, 'reservation_request_total');
         const unexpected = metricValue(
           snapshot,

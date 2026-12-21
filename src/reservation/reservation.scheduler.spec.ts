@@ -5,6 +5,7 @@ describe('ReservationScheduler metrics', () => {
   type SchedulerRoutine = (signal: RedlockAbortSignal) => Promise<unknown>;
 
   const acquiredLock = {
+    claimInterval: jest.fn().mockResolvedValue(true),
     runExclusive: jest.fn(
       (_resource: string, _duration: number, routine: SchedulerRoutine) =>
         routine(new AbortController().signal).then((value) => ({
@@ -69,6 +70,7 @@ describe('ReservationScheduler metrics', () => {
       syncAvailableSeats: jest.fn(),
     };
     const skippedLock = {
+      claimInterval: jest.fn().mockResolvedValue(true),
       runExclusive: jest.fn().mockResolvedValue({ acquired: false }),
     };
     const scheduler = new ReservationScheduler(
@@ -79,5 +81,45 @@ describe('ReservationScheduler metrics', () => {
     await scheduler.handleSeatSync();
 
     expect(reservationService.syncAvailableSeats).not.toHaveBeenCalled();
+  });
+
+  it('skips seat sync when this interval was already claimed cluster-wide', async () => {
+    const reservationService = { syncAvailableSeats: jest.fn() };
+    const lock = {
+      claimInterval: jest.fn().mockResolvedValue(false),
+      runExclusive: jest.fn(),
+    };
+    const scheduler = new ReservationScheduler(
+      reservationService as never,
+      lock as never,
+    );
+
+    await scheduler.handleSeatSync();
+
+    expect(lock.claimInterval).toHaveBeenCalledWith(
+      expect.stringContaining('slots:reservation-scheduler:seat-sync'),
+      5_000,
+    );
+    expect(lock.runExclusive).not.toHaveBeenCalled();
+    expect(reservationService.syncAvailableSeats).not.toHaveBeenCalled();
+  });
+
+  it('runs seat sync inside the lock after claiming the interval', async () => {
+    const reservationService = {
+      syncAvailableSeats: jest.fn().mockResolvedValue(1),
+    };
+    const scheduler = new ReservationScheduler(
+      reservationService as never,
+      acquiredLock as never,
+    );
+
+    await scheduler.handleSeatSync();
+
+    expect(acquiredLock.runExclusive).toHaveBeenCalledWith(
+      expect.stringContaining('locks:reservation-scheduler:seat-sync'),
+      30_000,
+      expect.any(Function),
+    );
+    expect(reservationService.syncAvailableSeats).toHaveBeenCalledTimes(1);
   });
 });

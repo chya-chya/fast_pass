@@ -590,4 +590,35 @@ describe('ReservationService result contract', () => {
     expect(tracker.markFailure).not.toHaveBeenCalled();
     expect(prisma.reservation.findUnique).not.toHaveBeenCalled();
   });
+
+  it('counts available seats with COUNT(*) and updates only changed performances', async () => {
+    const { service } = createService([[null, 'OK']]);
+    const prisma = {
+      seat: {
+        groupBy: jest.fn().mockResolvedValue([
+          { performanceId: 'perf-a', _count: { _all: 10 } },
+          { performanceId: 'perf-b', _count: { _all: 7 } },
+        ]),
+      },
+      performance: {
+        findMany: jest.fn().mockResolvedValue([
+          { id: 'perf-a', availableSeats: 10 },
+          { id: 'perf-b', availableSeats: 9 },
+        ]),
+        update: jest.fn().mockResolvedValue({}),
+      },
+    };
+    Object.defineProperty(service, 'prisma', { value: prisma });
+
+    await expect(service.syncAvailableSeats()).resolves.toBe(1);
+
+    expect(prisma.seat.groupBy).toHaveBeenCalledWith(
+      expect.objectContaining({ _count: { _all: true } }),
+    );
+    expect(prisma.performance.update).toHaveBeenCalledTimes(1);
+    expect(prisma.performance.update).toHaveBeenCalledWith({
+      where: { id: 'perf-b' },
+      data: { availableSeats: 7 },
+    });
+  });
 });

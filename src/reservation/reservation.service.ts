@@ -859,26 +859,43 @@ export class ReservationService {
   // Performance 테이블의 availableSeats를 실제 Seat 테이블의 status를 기반으로 갱신
   async syncAvailableSeats(signal?: AbortSignal) {
     if (signal?.aborted) throw new Error('seat sync lock lost');
-    // 1. 모든 Performance ID 조회 (혹은 활성 Performance만 조회)
-    // 여기서는 간단하게 count 집계가 필요한 Performance들을 찾습니다.
-    // groupBy로 성능 최적화: PerformanceId별 AVAILABLE 좌석 수 집계
+    // PerformanceId별 AVAILABLE 좌석 수 집계.
+    // COUNT(*)는 (performanceId, status) 인덱스만 읽는다. COUNT(id)는 id가
+    // 인덱스에 없어 Seat 테이블 전체를 읽었고, 77만 좌석에서 1초 넘게 걸렸다.
     const seatCounts = await this.prisma.seat.groupBy({
       by: ['performanceId'],
       where: {
         status: 'AVAILABLE',
       },
       _count: {
-        id: true,
+        _all: true,
       },
     });
+    if (seatCounts.length === 0) return 0;
 
-    // 2. Performance 테이블 업데이트
+    // 값이 바뀐 공연만 갱신해 불필요한 행 잠금과 WAL 기록을 피한다.
+    const current = await this.prisma.performance.findMany({
+      where: { id: { in: seatCounts.map((group) => group.performanceId) } },
+      select: { id: true, availableSeats: true },
+    });
+    const currentById = new Map(
+      current.map((performance) => [
+        performance.id,
+        performance.availableSeats,
+      ]),
+    );
+    const changed = seatCounts.filter(
+      (group) =>
+        currentById.has(group.performanceId) &&
+        currentById.get(group.performanceId) !== group._count._all,
+    );
+
     const results = await Promise.allSettled(
-      seatCounts.map((group) => {
+      changed.map((group) => {
         if (signal?.aborted) throw new Error('seat sync lock lost');
         return this.prisma.performance.update({
           where: { id: group.performanceId },
-          data: { availableSeats: group._count.id },
+          data: { availableSeats: group._count._all },
         });
       }),
     );
