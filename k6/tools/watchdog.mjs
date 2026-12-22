@@ -41,7 +41,10 @@ import {
   collectApplicationSnapshot,
   collectPm2Snapshots,
 } from './metrics-source.mjs';
-import { summarizeWorkerStages } from '../lib/prometheus.js';
+import {
+  summarizeExpirationRuns,
+  summarizeWorkerStages,
+} from '../lib/prometheus.js';
 
 const { Pool } = pg;
 const execFileAsync = promisify(execFile);
@@ -538,6 +541,7 @@ async function main() {
     databaseProbeMisses: 0,
     databaseActivity: emptyDatabaseActivityTotals(),
     workerStageSeconds: null,
+    expirationRuns: null,
     databaseStatements: null,
     lastMonitoringFailure: null,
     monitoringInputs: {
@@ -639,6 +643,14 @@ async function main() {
         );
       } catch {
         state.workerStageSeconds = null;
+      }
+      try {
+        state.expirationRuns = summarizeExpirationRuns(
+          applicationWindow.first,
+          applicationWindow.last,
+        );
+      } catch {
+        state.expirationRuns = null;
       }
     }
     state.status = status;

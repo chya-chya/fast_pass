@@ -35,8 +35,16 @@ export const WORKER_STAGES = Object.freeze([
   'finalize',
 ]);
 
+// Optional as well: one observation per overdue-reservation expiration run.
+const EXPIRATION_HISTOGRAMS = Object.freeze({
+  seconds: 'reservation_expiration_run_seconds',
+  rows: 'reservation_expiration_run_rows',
+});
+
 const HISTOGRAM_NAMES = new Set([
   WORKER_STAGE_HISTOGRAM,
+  EXPIRATION_HISTOGRAMS.seconds,
+  EXPIRATION_HISTOGRAMS.rows,
   'reservation_persistence_latency_seconds',
   'reservation_scheduler_batch_size',
   'reservation_scheduler_batch_duration_seconds',
@@ -207,6 +215,14 @@ function workerStageWindows(start, end) {
 // Worker stage latency between two snapshots of the same worker fleet.
 export function summarizeWorkerStages(start, end) {
   return workerStageWindows(start, end);
+}
+
+// Expiration runs between two snapshots: run durations and expired rows.
+export function summarizeExpirationRuns(start, end) {
+  return {
+    runSeconds: histogramWindow(start, end, EXPIRATION_HISTOGRAMS.seconds),
+    runRows: histogramWindow(start, end, EXPIRATION_HISTOGRAMS.rows),
+  };
 }
 
 function missingMetrics(snapshot) {

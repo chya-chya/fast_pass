@@ -3,6 +3,7 @@ import test from 'node:test';
 
 import {
   parsePrometheusSnapshot,
+  summarizeExpirationRuns,
   summarizePrometheusWindow,
 } from '../lib/prometheus.js';
 
@@ -103,4 +104,24 @@ test('splits worker stage time by stage without requiring the metric', () => {
     result.missingMetrics.includes('reservation_worker_stage_seconds'),
     false,
   );
+});
+
+test('summarizes expiration runs between two worker snapshots', () => {
+  const runs = (count, seconds, rows) =>
+    parsePrometheusSnapshot(
+      [
+        `reservation_expiration_run_seconds_bucket{le="1",${labels}} ${count}`,
+        `reservation_expiration_run_seconds_bucket{le="+Inf",${labels}} ${count}`,
+        `reservation_expiration_run_seconds_sum{${labels}} ${seconds}`,
+        `reservation_expiration_run_seconds_count{${labels}} ${count}`,
+        `reservation_expiration_run_rows_bucket{le="1000",${labels}} ${count}`,
+        `reservation_expiration_run_rows_bucket{le="+Inf",${labels}} ${count}`,
+        `reservation_expiration_run_rows_sum{${labels}} ${rows}`,
+        `reservation_expiration_run_rows_count{${labels}} ${count}`,
+      ].join('\n'),
+    );
+  const result = summarizeExpirationRuns(runs(2, 0.4, 100), runs(5, 1.9, 3100));
+  assert.equal(result.runSeconds.count, 3);
+  assert.equal(result.runRows.count, 3);
+  assert.equal(result.runRows.sum, 3000);
 });

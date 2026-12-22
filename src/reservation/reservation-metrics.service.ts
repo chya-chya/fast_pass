@@ -75,6 +75,12 @@ export class ReservationMetricsService
     @Optional()
     @InjectMetric('reservation_worker_stage_seconds')
     private readonly workerStage?: Histogram<string>,
+    @Optional()
+    @InjectMetric('reservation_expiration_run_seconds')
+    private readonly expirationRunSeconds?: Histogram<string>,
+    @Optional()
+    @InjectMetric('reservation_expiration_run_rows')
+    private readonly expirationRunRows?: Histogram<string>,
   ) {}
 
   async onModuleInit(): Promise<void> {
@@ -136,6 +142,12 @@ export class ReservationMetricsService
   // transaction and Redis finalization, so a slow drain shows where it waits.
   observeWorkerStage(stage: WorkerStage, durationSeconds: number): void {
     this.workerStage?.labels(stage).observe(Math.max(durationSeconds, 0));
+  }
+
+  // One observation per expiration run that held the cluster lock.
+  observeExpirationRun(expired: number, durationSeconds: number): void {
+    this.expirationRunRows?.observe(Math.max(expired, 0));
+    this.expirationRunSeconds?.observe(Math.max(durationSeconds, 0));
   }
 
   observeSchedulerBatch(processed: number, durationSeconds: number): void {

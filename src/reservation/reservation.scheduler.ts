@@ -37,10 +37,15 @@ export class ReservationScheduler {
         SCHEDULER_LOCK_DURATION_MS,
         async (signal) => {
           this.logger.log('Checking for expired reservations...');
+          const startedAt = process.hrtime.bigint();
           const threshold = new Date(Date.now() - 10 * 60 * 1000);
           const count = await this.reservationService.expireOverdueReservations(
             threshold,
             signal,
+          );
+          this.reservationMetrics?.observeExpirationRun(
+            count,
+            Number(process.hrtime.bigint() - startedAt) / 1_000_000_000,
           );
           if (count > 0) {
             this.logger.log(`Expired ${count} pending reservations.`);

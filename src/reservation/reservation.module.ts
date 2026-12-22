@@ -65,6 +65,16 @@ import { SchedulerLockService } from './scheduler-lock.service';
       ],
     }),
     makeHistogramProvider({
+      name: 'reservation_expiration_run_seconds',
+      help: 'Duration of one overdue-reservation expiration run',
+      buckets: [0.01, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60],
+    }),
+    makeHistogramProvider({
+      name: 'reservation_expiration_run_rows',
+      help: 'Reservations expired by one expiration run',
+      buckets: [0, 1, 10, 100, 500, 1000, 5000, 10000, 50000],
+    }),
+    makeHistogramProvider({
       name: 'reservation_scheduler_batch_size',
       help: 'Successfully processed reservations per scheduler batch',
       buckets: [0, 1, 5, 10, 25, 50],

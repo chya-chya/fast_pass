@@ -65,6 +65,25 @@ describe('ReservationScheduler metrics', () => {
     );
   });
 
+  it('records each expiration run when metrics are available', async () => {
+    const reservationService = {
+      expireOverdueReservations: jest.fn().mockResolvedValue(7),
+    };
+    const metrics = { observeExpirationRun: jest.fn() };
+    const scheduler = new ReservationScheduler(
+      reservationService as never,
+      acquiredLock as never,
+      metrics as never,
+    );
+
+    await scheduler.handleExpiredReservations();
+
+    expect(metrics.observeExpirationRun).toHaveBeenCalledWith(
+      7,
+      expect.any(Number),
+    );
+  });
+
   it('does not run maintenance when another process owns the lock', async () => {
     const reservationService = {
       syncAvailableSeats: jest.fn(),

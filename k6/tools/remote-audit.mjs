@@ -355,6 +355,7 @@ async function main() {
           minima: watchdog.minima,
           trends: watchdog.trends,
           workerStageSeconds: watchdog.workerStageSeconds ?? null,
+          expirationRuns: watchdog.expirationRuns ?? null,
         },
       },
       database: {
