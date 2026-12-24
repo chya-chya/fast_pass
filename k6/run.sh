@@ -99,6 +99,9 @@ if [[ ${watchdog_enabled} -eq 1 ]]; then
 fi
 
 if [[ "${REMOTE_APPROVAL_VERIFIED:-false}" == 'true' && "${FIXTURE_SEED_MODE:-}" == 'chunked-bulk' ]]; then
+  # Vacuum the freshly seeded tables and wait for autovacuum to go idle so
+  # background maintenance does not compete with the run. Never fails the run.
+  node k6/tools/db-settle.mjs --execute
   node k6/tools/fixture-activate.mjs --execute
 fi
 

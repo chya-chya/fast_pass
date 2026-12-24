@@ -14,7 +14,7 @@ export class SchedulerLockService {
   private readonly logger = new Logger(SchedulerLockService.name);
   private readonly redlock: Redlock;
 
-  constructor(@Inject('REDIS_CLIENT') redis: Redis) {
+  constructor(@Inject('REDIS_CLIENT') private readonly redis: Redis) {
     this.redlock = new Redlock([redis], {
       driftFactor: 0.01,
       retryCount: 0,
@@ -27,6 +27,32 @@ export class SchedulerLockService {
         this.logger.warn('Scheduler distributed lock Redis error');
       }
     });
+  }
+
+  /**
+   * Claims one cluster-wide slot per interval. Every worker process runs the
+   * same @Interval timer, and a lock alone only stops overlap: the next
+   * process starts as soon as the previous run releases it. The slot key
+   * expires on its own, so at most one claim succeeds per interval. A Redis
+   * error is treated as "not claimed" so the tick is skipped.
+   */
+  async claimInterval(resource: string, intervalMs: number): Promise<boolean> {
+    if (!resource || !Number.isInteger(intervalMs) || intervalMs <= 0) {
+      throw new Error('scheduler interval configuration is invalid');
+    }
+    try {
+      const claimed = await this.redis.set(
+        resource,
+        String(Date.now()),
+        'PX',
+        intervalMs,
+        'NX',
+      );
+      return claimed === 'OK';
+    } catch {
+      this.logger.warn('Scheduler interval slot could not be claimed');
+      return false;
+    }
   }
 
   async runExclusive<T>(

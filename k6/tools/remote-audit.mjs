@@ -227,6 +227,14 @@ async function main() {
     const watchdog = JSON.parse(
       await readFile(path.join(resultDirectory, '.watchdog.json.tmp'), 'utf8'),
     );
+    // Written only when a remote chunked-bulk fixture was settled before load.
+    const databaseSettle = await readFile(
+      path.join(resultDirectory, '.db-settle.json.tmp'),
+      'utf8',
+    ).then(
+      (raw) => JSON.parse(raw),
+      () => null,
+    );
     if (watchdog.status !== 'COMPLETED' || watchdog.monitoringFailures !== 0) {
       reasons.push(watchdog.abortReason || 'WATCHDOG_INCOMPLETE');
     }
@@ -346,12 +354,15 @@ async function main() {
           maxima: watchdog.maxima,
           minima: watchdog.minima,
           trends: watchdog.trends,
+          workerStageSeconds: watchdog.workerStageSeconds ?? null,
+          expirationRuns: watchdog.expirationRuns ?? null,
         },
       },
       database: {
         status: 'available',
         reason: null,
         summary: databaseStats.rows[0] || {},
+        settle: databaseSettle,
       },
       redis: { status: 'available', reason: null, summary: redisSummary },
       pm2: {

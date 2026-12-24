@@ -3,6 +3,7 @@ import test from 'node:test';
 
 import {
   parsePrometheusSnapshot,
+  summarizeExpirationRuns,
   summarizePrometheusWindow,
 } from '../lib/prometheus.js';
 
@@ -77,4 +78,50 @@ test('preserves the PM2 inventory metrics required by the remote watchdog', () =
     result.series.map((series) => series.name),
     ['pm2_scrape_up', 'pm2_up', 'pm2_restarts'],
   );
+});
+
+test('splits worker stage time by stage without requiring the metric', () => {
+  const stage = (name, fast, slow) => [
+    `reservation_worker_stage_seconds_bucket{stage="${name}",le="0.01",${labels}} ${fast}`,
+    `reservation_worker_stage_seconds_bucket{stage="${name}",le="1",${labels}} ${fast + slow}`,
+    `reservation_worker_stage_seconds_bucket{stage="${name}",le="+Inf",${labels}} ${fast + slow}`,
+    `reservation_worker_stage_seconds_sum{stage="${name}",${labels}} ${fast * 0.005 + slow * 0.5}`,
+    `reservation_worker_stage_seconds_count{stage="${name}",${labels}} ${fast + slow}`,
+  ];
+  const start = parsePrometheusSnapshot(
+    [...stage('claim', 0, 0), ...stage('db_transaction', 0, 0)].join('\n'),
+  );
+  const end = parsePrometheusSnapshot(
+    [...stage('claim', 10, 0), ...stage('db_transaction', 2, 8)].join('\n'),
+  );
+  const result = summarizePrometheusWindow(start, end);
+  assert.equal(result.workerStageSeconds.claim.count, 10);
+  assert.equal(result.workerStageSeconds.claim.p95UpperBound, 0.01);
+  assert.equal(result.workerStageSeconds.db_transaction.count, 10);
+  assert.equal(result.workerStageSeconds.db_transaction.p95UpperBound, 1);
+  assert.equal(result.workerStageSeconds.finalize.count, null);
+  assert.equal(
+    result.missingMetrics.includes('reservation_worker_stage_seconds'),
+    false,
+  );
+});
+
+test('summarizes expiration runs between two worker snapshots', () => {
+  const runs = (count, seconds, rows) =>
+    parsePrometheusSnapshot(
+      [
+        `reservation_expiration_run_seconds_bucket{le="1",${labels}} ${count}`,
+        `reservation_expiration_run_seconds_bucket{le="+Inf",${labels}} ${count}`,
+        `reservation_expiration_run_seconds_sum{${labels}} ${seconds}`,
+        `reservation_expiration_run_seconds_count{${labels}} ${count}`,
+        `reservation_expiration_run_rows_bucket{le="1000",${labels}} ${count}`,
+        `reservation_expiration_run_rows_bucket{le="+Inf",${labels}} ${count}`,
+        `reservation_expiration_run_rows_sum{${labels}} ${rows}`,
+        `reservation_expiration_run_rows_count{${labels}} ${count}`,
+      ].join('\n'),
+    );
+  const result = summarizeExpirationRuns(runs(2, 0.4, 100), runs(5, 1.9, 3100));
+  assert.equal(result.runSeconds.count, 3);
+  assert.equal(result.runRows.count, 3);
+  assert.equal(result.runRows.sum, 3000);
 });

@@ -5,6 +5,7 @@ import { ReservationMetricsService } from './reservation-metrics.service';
 import { SchedulerLockService } from './scheduler-lock.service';
 
 const SCHEDULER_LOCK_DURATION_MS = 30_000;
+const SEAT_SYNC_INTERVAL_MS = 5_000;
 
 @Injectable()
 export class ReservationScheduler {
@@ -23,6 +24,11 @@ export class ReservationScheduler {
     return `${prefix}locks:reservation-scheduler:${task}`;
   }
 
+  private intervalResource(task: 'seat-sync'): string {
+    const prefix = process.env.REDIS_KEY_PREFIX || '';
+    return `${prefix}slots:reservation-scheduler:${task}`;
+  }
+
   @Cron(CronExpression.EVERY_MINUTE)
   async handleExpiredReservations() {
     try {
@@ -31,10 +37,15 @@ export class ReservationScheduler {
         SCHEDULER_LOCK_DURATION_MS,
         async (signal) => {
           this.logger.log('Checking for expired reservations...');
+          const startedAt = process.hrtime.bigint();
           const threshold = new Date(Date.now() - 10 * 60 * 1000);
           const count = await this.reservationService.expireOverdueReservations(
             threshold,
             signal,
+          );
+          this.reservationMetrics?.observeExpirationRun(
+            count,
+            Number(process.hrtime.bigint() - startedAt) / 1_000_000_000,
           );
           if (count > 0) {
             this.logger.log(`Expired ${count} pending reservations.`);
@@ -78,10 +89,17 @@ export class ReservationScheduler {
     }
   }
 
-  // 5초마다 잔여 좌석 수 동기화 (Eventual Consistency)
-  @Interval(5000)
+  // 클러스터 전체에서 5초에 한 번 잔여 좌석 수 동기화 (Eventual Consistency)
+  // 모든 worker가 같은 타이머를 돌리므로, 락만으로는 앞 실행이 끝나는 즉시
+  // 다른 worker가 이어서 실행해 사실상 쉬지 않고 집계가 돌았다.
+  @Interval(SEAT_SYNC_INTERVAL_MS)
   async handleSeatSync() {
     try {
+      const claimed = await this.schedulerLock.claimInterval(
+        this.intervalResource('seat-sync'),
+        SEAT_SYNC_INTERVAL_MS,
+      );
+      if (!claimed) return;
       await this.schedulerLock.runExclusive(
         this.lockResource('seat-sync'),
         SCHEDULER_LOCK_DURATION_MS,

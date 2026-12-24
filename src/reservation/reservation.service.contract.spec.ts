@@ -590,4 +590,84 @@ describe('ReservationService result contract', () => {
     expect(tracker.markFailure).not.toHaveBeenCalled();
     expect(prisma.reservation.findUnique).not.toHaveBeenCalled();
   });
+
+  it('counts available seats with COUNT(*) and updates only changed performances', async () => {
+    const { service } = createService([[null, 'OK']]);
+    const prisma = {
+      seat: {
+        groupBy: jest.fn().mockResolvedValue([
+          { performanceId: 'perf-a', _count: { _all: 10 } },
+          { performanceId: 'perf-b', _count: { _all: 7 } },
+        ]),
+      },
+      performance: {
+        findMany: jest.fn().mockResolvedValue([
+          { id: 'perf-a', availableSeats: 10 },
+          { id: 'perf-b', availableSeats: 9 },
+        ]),
+        update: jest.fn().mockResolvedValue({}),
+      },
+    };
+    Object.defineProperty(service, 'prisma', { value: prisma });
+
+    await expect(service.syncAvailableSeats()).resolves.toBe(1);
+
+    expect(prisma.seat.groupBy).toHaveBeenCalledWith(
+      expect.objectContaining({ _count: { _all: true } }),
+    );
+    expect(prisma.performance.update).toHaveBeenCalledTimes(1);
+    expect(prisma.performance.update).toHaveBeenCalledWith({
+      where: { id: 'perf-b' },
+      data: { availableSeats: 7 },
+    });
+  });
+
+  it('expires overdue reservations in batches and resets their seat cache', async () => {
+    const { service } = createService([[null, 'OK']]);
+    const queryRaw = jest
+      .fn()
+      .mockResolvedValueOnce([
+        { id: 'r1', seatId: 's1' },
+        { id: 'r2', seatId: 's2' },
+      ])
+      .mockResolvedValueOnce([{ id: 'r3', seatId: 's3' }]);
+    const pipeline = {
+      set: jest.fn().mockReturnThis(),
+      exec: jest.fn().mockResolvedValue([]),
+    };
+    Object.defineProperty(service, 'prisma', {
+      value: { $queryRaw: queryRaw },
+    });
+    Object.defineProperty(service, 'redisClient', {
+      value: { pipeline: jest.fn(() => pipeline) },
+    });
+
+    await expect(
+      service.expireOverdueReservations(new Date(), undefined, 2),
+    ).resolves.toBe(3);
+
+    expect(queryRaw).toHaveBeenCalledTimes(2);
+    expect(pipeline.set).toHaveBeenCalledWith(
+      'seat:s3:status',
+      'AVAILABLE',
+      'EX',
+      600,
+    );
+    expect(pipeline.set).toHaveBeenCalledTimes(3);
+  });
+
+  it('stops expiring when the scheduler lock is lost', async () => {
+    const { service } = createService([[null, 'OK']]);
+    const queryRaw = jest.fn();
+    Object.defineProperty(service, 'prisma', {
+      value: { $queryRaw: queryRaw },
+    });
+    const controller = new AbortController();
+    controller.abort();
+
+    await expect(
+      service.expireOverdueReservations(new Date(), controller.signal),
+    ).rejects.toThrow('reservation expiration lock lost');
+    expect(queryRaw).not.toHaveBeenCalled();
+  });
 });

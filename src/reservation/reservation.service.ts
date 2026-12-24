@@ -33,6 +33,7 @@ import {
 import {
   ReservationLuaResult,
   ReservationMetricsService,
+  WorkerStage,
 } from './reservation-metrics.service';
 
 interface ReservationQueueData extends TrackedReservationData {
@@ -59,6 +60,7 @@ interface PendingReservation {
 }
 
 const SAFE_RESERVATION_ID = /^[A-Za-z0-9_-]{1,128}$/;
+const EXPIRATION_BATCH_SIZE = 500;
 
 class PermanentQueueMessageError extends Error {
   constructor(public readonly failureCode: string) {
@@ -448,6 +450,7 @@ export class ReservationService {
     let message: ClaimedReservationMessage | null = null;
     let data: ReservationQueueData | undefined;
     let transactionCommitted = false;
+    const claimStartedAt = process.hrtime.bigint();
     try {
       message = await this.testRunTracker.claimNext();
       if (!message) return false; // Queue empty
@@ -476,9 +479,11 @@ export class ReservationService {
       data = this.parseQueueData(message);
       const { userId, seatId, id, reservedAt, runId, requestId } = data;
       await this.testRunTracker.markProcessingStarted(message, data);
+      this.observeWorkerStage('claim', claimStartedAt);
       const stopClaimHeartbeat =
         this.testRunTracker.startClaimHeartbeat(message);
 
+      const transactionStartedAt = process.hrtime.bigint();
       try {
         await this.prisma.$transaction(async (tx) => {
           const existing = await tx.reservation.findUnique({
@@ -560,12 +565,15 @@ export class ReservationService {
           throw new PermanentQueueMessageError('IDEMPOTENCY_CONFLICT');
         }
       } finally {
+        this.observeWorkerStage('db_transaction', transactionStartedAt);
         await stopClaimHeartbeat();
       }
       transactionCommitted = true;
       this.reservationMetrics?.observePersistenceLatency(message.streamId);
 
+      const finalizeStartedAt = process.hrtime.bigint();
       await this.testRunTracker.markSuccess(message, data);
+      this.observeWorkerStage('finalize', finalizeStartedAt);
       console.log(`Processed reservation ${id} for seat ${seatId}`);
       this.processedCounter.labels('success').inc();
       return true; // Processed one
@@ -603,6 +611,13 @@ export class ReservationService {
       }
       return false;
     }
+  }
+
+  private observeWorkerStage(stage: WorkerStage, startedAt: bigint): void {
+    this.reservationMetrics?.observeWorkerStage(
+      stage,
+      Number(process.hrtime.bigint() - startedAt) / 1_000_000_000,
+    );
   }
 
   private parseQueueData(
@@ -814,28 +829,58 @@ export class ReservationService {
     return updatedReservation;
   }
 
-  async expireOverdueReservations(thresholdDate: Date, signal?: AbortSignal) {
-    if (signal?.aborted) throw new Error('reservation expiration lock lost');
-    // 만료 대상 예약 조회
-    const overdueReservations = await this.prisma.reservation.findMany({
-      where: {
-        status: 'PENDING',
-        reservedAt: {
-          lt: thresholdDate,
-        },
-      },
-      select: { id: true },
-    });
-
+  // 10분 넘게 결제되지 않은 PENDING 예약을 CANCELLED로 바꾸고 좌석을 되돌린다.
+  // 예전에는 한 건씩 트랜잭션을 열어 초당 수십 건밖에 처리하지 못했고, 부하가
+  // 큰 soak에서 만료가 밀리며 worker와 DB를 두고 경쟁했다. 이제 청크 단위
+  // 한 문장으로 처리한다. 좌석이 HELD가 아닌 예약은 예전처럼 건드리지 않는다.
+  async expireOverdueReservations(
+    thresholdDate: Date,
+    signal?: AbortSignal,
+    batchSize = EXPIRATION_BATCH_SIZE,
+  ) {
     let count = 0;
-    for (const reservation of overdueReservations) {
+    for (;;) {
       if (signal?.aborted) throw new Error('reservation expiration lock lost');
+      const expired = await this.prisma.$queryRaw<
+        Array<{ id: string; seatId: string }>
+      >`
+        WITH due AS (
+          SELECT r."id", r."seatId"
+          FROM "Reservation" r
+          JOIN "Seat" s ON s."id" = r."seatId"
+          WHERE r."status" = 'PENDING'
+            AND r."reservedAt" < ${thresholdDate}
+            AND s."status" = 'HELD'
+          ORDER BY r."reservedAt"
+          LIMIT ${batchSize}
+          FOR UPDATE OF r, s SKIP LOCKED
+        ), released AS (
+          UPDATE "Seat" s
+          SET "status" = 'AVAILABLE', "version" = s."version" + 1, "updatedAt" = now()
+          FROM due
+          WHERE s."id" = due."seatId"
+          RETURNING s."id"
+        )
+        UPDATE "Reservation" r
+        SET "status" = 'CANCELLED'
+        FROM due
+        WHERE r."id" = due."id"
+        RETURNING r."id", r."seatId"
+      `;
+      if (expired.length === 0) break;
+      count += expired.length;
       try {
-        await this.releaseReservation(reservation.id);
-        count++;
+        const pipeline = this.redisClient.pipeline();
+        for (const row of expired) {
+          pipeline.set(`seat:${row.seatId}:status`, 'AVAILABLE', 'EX', 600);
+        }
+        await pipeline.exec();
       } catch {
-        console.error(`Failed to expire reservation ${reservation.id}`);
+        this.logger.error(
+          'Reservation cache synchronization failed after expiration',
+        );
       }
+      if (expired.length < batchSize) break;
     }
 
     return count;
@@ -845,26 +890,43 @@ export class ReservationService {
   // Performance 테이블의 availableSeats를 실제 Seat 테이블의 status를 기반으로 갱신
   async syncAvailableSeats(signal?: AbortSignal) {
     if (signal?.aborted) throw new Error('seat sync lock lost');
-    // 1. 모든 Performance ID 조회 (혹은 활성 Performance만 조회)
-    // 여기서는 간단하게 count 집계가 필요한 Performance들을 찾습니다.
-    // groupBy로 성능 최적화: PerformanceId별 AVAILABLE 좌석 수 집계
+    // PerformanceId별 AVAILABLE 좌석 수 집계.
+    // COUNT(*)는 (performanceId, status) 인덱스만 읽는다. COUNT(id)는 id가
+    // 인덱스에 없어 Seat 테이블 전체를 읽었고, 77만 좌석에서 1초 넘게 걸렸다.
     const seatCounts = await this.prisma.seat.groupBy({
       by: ['performanceId'],
       where: {
         status: 'AVAILABLE',
       },
       _count: {
-        id: true,
+        _all: true,
       },
     });
+    if (seatCounts.length === 0) return 0;
 
-    // 2. Performance 테이블 업데이트
+    // 값이 바뀐 공연만 갱신해 불필요한 행 잠금과 WAL 기록을 피한다.
+    const current = await this.prisma.performance.findMany({
+      where: { id: { in: seatCounts.map((group) => group.performanceId) } },
+      select: { id: true, availableSeats: true },
+    });
+    const currentById = new Map(
+      current.map((performance) => [
+        performance.id,
+        performance.availableSeats,
+      ]),
+    );
+    const changed = seatCounts.filter(
+      (group) =>
+        currentById.has(group.performanceId) &&
+        currentById.get(group.performanceId) !== group._count._all,
+    );
+
     const results = await Promise.allSettled(
-      seatCounts.map((group) => {
+      changed.map((group) => {
         if (signal?.aborted) throw new Error('seat sync lock lost');
         return this.prisma.performance.update({
           where: { id: group.performanceId },
-          data: { availableSeats: group._count.id },
+          data: { availableSeats: group._count._all },
         });
       }),
     );

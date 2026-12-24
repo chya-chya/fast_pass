@@ -132,6 +132,12 @@ async function summarize(directory) {
       minCpuCredit: server?.app?.summary?.minima?.cpuCreditBalance ?? null,
       trends: server?.app?.summary?.trends ?? null,
       histograms: findHistograms(server),
+      workerStageSeconds:
+        server?.app?.summary?.workerStageSeconds ??
+        server?.app?.workerStageSeconds ??
+        null,
+      expirationRuns: server?.app?.summary?.expirationRuns ?? null,
+      databaseSettle: server?.database?.settle ?? null,
       pm2Restarts: server?.pm2?.processRestarts ?? null,
       watchdog: server?.watchdog
         ? {
@@ -140,6 +146,8 @@ async function summarize(directory) {
             sampleCount: server.watchdog.sampleCount,
             monitoringFailures: server.watchdog.monitoringFailures,
             databaseProbeMisses: server.watchdog.databaseProbeMisses ?? null,
+            databaseActivity: server.watchdog.databaseActivity ?? null,
+            databaseStatements: server.watchdog.databaseStatements ?? null,
           }
         : null,
     },
