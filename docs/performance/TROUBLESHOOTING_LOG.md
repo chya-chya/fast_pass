@@ -25,7 +25,8 @@ AWS 무인 실행(`infra/auto-run`)으로 12단계 부하 테스트를 돌리면
 | 13 | auto-202612170651 | 300 RPS soak 75초 만에 `QUEUE_DEPTH_HIGH` | 처리율 저하, 원인 불명 | 진단 지표 추가 + soak 전 DB 정리 |
 | 14 | auto-202612180425 | 300 RPS soak 7.5분 만에 `QUEUE_DEPTH_HIGH` | 좌석 동기화 쿼리가 쉬지 않고 실행되며 DB를 점유 (확인) | 클러스터 단위 5초 1회 + COUNT(*) |
 | 15 | auto-202612210644 | soak 약 30분 만에 중단, 이후 정리 단계가 4시간 넘게 멈춘 듯 보임 | Seat 삭제 시 FK 검사가 Reservation 전체를 훑음, seatId 일반 인덱스 없음 (확인, **앱 스키마 문제**) | `Reservation(seatId)` 인덱스 추가 |
-| 16 | auto-202612210644 | soak 약 30분 동안 1분 간격으로 큐가 1,000~2,000건씩 튀다가 마지막에 10,000건 초과 | 10분 지난 미결제 예약을 만료시키는 작업이 한 건씩 처리되어 부하를 못 따라감 (추정) | 만료 일괄 처리 + 인덱스 + 지표 (검증 중) |
+| 16 | auto-202612210644 | soak 약 30분 동안 1분 간격으로 큐가 1,000~2,000건씩 튀다가 마지막에 10,000건 초과 | 10분 지난 미결제 예약을 만료시키는 작업이 한 건씩 처리되어 부하를 못 따라감 (추정) | 만료 일괄 처리 + 인덱스 + 지표 (검증 중, #17 때문에 아직 미검증) |
+| 17 | auto-202612220332 | 첫 smoke 직전 preflight 실패 `database migration does not match`, 테스트 0건 | 승인서의 기대 마이그레이션 ID가 예시 파일에 고정돼 새 마이그레이션 추가 후 불일치 (확인, **실행 도구 문제**) | 승인서 작성 시 저장소의 최신 마이그레이션을 자동 사용 |
 
 ## 상세
 
@@ -129,3 +130,13 @@ AWS 무인 실행(`infra/auto-run`)으로 12단계 부하 테스트를 돌리면
   - `Reservation(status, reservedAt)` 인덱스 추가 (마이그레이션 20261222040000).
   - 만료 실행 시간(`reservation_expiration_run_seconds`)과 건수(`reservation_expiration_run_rows`) 지표를 추가하고 soak 결과의 `app.summary.expirationRuns`에 남긴다.
   - 로컬 측정: 만료 대상 35,000건을 3.5초에 처리(초당 약 1만 건). 최근 예약 315건은 그대로 PENDING으로 남는 것도 확인했다.
+
+### 17. 마이그레이션 ID 불일치로 테스트 시작 전 중단 (auto-202612220332)
+- 증상: #16 수정본으로 실행했지만 04:00Z EXECUTE 시작 직후 첫 smoke의 preflight에서 거부됐다. 테스트 요청은 0건이고 04:08Z에 철거가 끝났다(잔여 자원 0).
+- 근거: 컨트롤러 로그의 `remote runner rejected: SSM command ... Failed`, 해당 SSM 명령 출력의 `preflight rejected: database migration does not match`.
+- 원인 (확인):
+  - preflight는 앱 `/health`가 알려주는 DB의 마지막 마이그레이션 이름이 승인서의 `expectedMigrationId`와 같은지 확인한다.
+  - 무인 실행이 만드는 승인서는 이 값을 `k6/remote/remote-approval.example.json`에서 그대로 복사했고, 거기에 `20261012090000_remote_test_tracking`이 고정돼 있었다.
+  - #15, #16에서 마이그레이션 두 개(20261221130000, 20261222040000)를 추가했으므로 DB는 `20261222040000_reservation_expiration_index`를 보고했다. 앱과 마이그레이션은 정상 적용됐다.
+  - 같은 브랜치의 auto-202612210644는 #15 마이그레이션보다 먼저 시작해서 이 문제를 겪지 않았다.
+- 조치: 승인서 작성 도구가 `prisma/migrations`의 가장 최근 폴더 이름을 `expectedMigrationId`로 넣도록 바꿨다. 앱 이미지가 같은 체크아웃에서 빌드되므로 항상 일치한다. 예시 파일 값도 갱신하고 테스트를 추가했다.

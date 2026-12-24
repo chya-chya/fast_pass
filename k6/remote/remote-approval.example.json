@@ -31,7 +31,7 @@
     "databaseName": "fast_pass_k6_aws_load_01",
     "redisReplicationGroupId": "fast-pass-free",
     "applicationParameterName": "/fast-pass-free/aws-load-01/app",
-    "expectedMigrationId": "20261012090000_remote_test_tracking"
+    "expectedMigrationId": "20261222040000_reservation_expiration_index"
   },
   "window": {
     "startsAt": "2099-01-01T00:00:00Z",
