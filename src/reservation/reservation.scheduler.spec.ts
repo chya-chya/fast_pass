@@ -1,4 +1,7 @@
-import { ReservationScheduler } from './reservation.scheduler';
+import {
+  ReservationScheduler,
+  queueConcurrency,
+} from './reservation.scheduler';
 import type { RedlockAbortSignal } from 'redlock';
 
 describe('ReservationScheduler metrics', () => {
@@ -41,6 +44,43 @@ describe('ReservationScheduler metrics', () => {
       expect.any(Number),
     );
     expect(acquiredLock.runExclusive).not.toHaveBeenCalled();
+  });
+
+  it('processes queue messages concurrently up to the batch limit', async () => {
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const reservationService = {
+      processNextReservation: jest.fn(async () => {
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        await new Promise((resolve) => setImmediate(resolve));
+        inFlight -= 1;
+        return true;
+      }),
+    };
+    const metrics = { observeSchedulerBatch: jest.fn() };
+    const scheduler = new ReservationScheduler(
+      reservationService as never,
+      acquiredLock as never,
+      metrics as never,
+    );
+
+    await scheduler.handleReservationQueue();
+
+    expect(maxInFlight).toBe(3);
+    expect(reservationService.processNextReservation).toHaveBeenCalledTimes(50);
+    expect(metrics.observeSchedulerBatch).toHaveBeenCalledWith(
+      50,
+      expect.any(Number),
+    );
+  });
+
+  it('reads queue concurrency from the environment with a safe default', () => {
+    expect(queueConcurrency(undefined)).toBe(3);
+    expect(queueConcurrency('0')).toBe(3);
+    expect(queueConcurrency('abc')).toBe(3);
+    expect(queueConcurrency('1')).toBe(1);
+    expect(queueConcurrency('500')).toBe(50);
   });
 
   it('runs expiration only inside the distributed lock', async () => {

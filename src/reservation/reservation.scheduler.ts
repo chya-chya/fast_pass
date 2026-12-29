@@ -6,6 +6,20 @@ import { SchedulerLockService } from './scheduler-lock.service';
 
 const SCHEDULER_LOCK_DURATION_MS = 30_000;
 const SEAT_SYNC_INTERVAL_MS = 5_000;
+const QUEUE_BATCH_LIMIT = 50;
+// 프로세스당 DB 연결이 4개(connection_limit=4)라, 만료·좌석 동기화·조회용으로
+// 하나를 남기고 3건까지 동시에 처리한다.
+const DEFAULT_QUEUE_CONCURRENCY = 3;
+
+export function queueConcurrency(
+  value = process.env.RESERVATION_QUEUE_CONCURRENCY,
+): number {
+  const parsed = Number(value);
+  if (!Number.isInteger(parsed) || parsed < 1) {
+    return DEFAULT_QUEUE_CONCURRENCY;
+  }
+  return Math.min(parsed, QUEUE_BATCH_LIMIT);
+}
 
 @Injectable()
 export class ReservationScheduler {
@@ -67,15 +81,30 @@ export class ReservationScheduler {
     let processedCount = 0;
 
     try {
-      // 한 번에 최대 50개씩 처리
-      for (let i = 0; i < 50; i++) {
-        const processed =
-          await this.reservationService.processNextReservation();
-        if (!processed) {
-          break;
+      // 한 번에 최대 50개씩, 여러 건을 동시에 처리한다. 건당 시간 대부분이
+      // DB 왕복 대기라 순차 처리로는 프로세스당 초당 약 20건에 그쳤다.
+      let remaining = QUEUE_BATCH_LIMIT;
+      let queueEmpty = false;
+      const lane = async () => {
+        while (!queueEmpty && remaining > 0) {
+          remaining -= 1;
+          const processed =
+            await this.reservationService.processNextReservation();
+          if (!processed) {
+            queueEmpty = true;
+            return;
+          }
+          processedCount += 1;
         }
-        processedCount += 1;
-      }
+      };
+      const results = await Promise.allSettled(
+        Array.from({ length: queueConcurrency() }, () => lane()),
+      );
+      const failure = results.find(
+        (result): result is PromiseRejectedResult =>
+          result.status === 'rejected',
+      );
+      if (failure) throw failure.reason;
     } catch (error) {
       this.logger.error('Failed to handle reservation queue', error);
     } finally {
