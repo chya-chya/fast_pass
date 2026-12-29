@@ -47,6 +47,7 @@ describe('ReservationScheduler metrics', () => {
   });
 
   it('processes queue messages concurrently up to the batch limit', async () => {
+    process.env.RESERVATION_QUEUE_CONCURRENCY = '3';
     let inFlight = 0;
     let maxInFlight = 0;
     const reservationService = {
@@ -67,6 +68,7 @@ describe('ReservationScheduler metrics', () => {
 
     await scheduler.handleReservationQueue();
 
+    delete process.env.RESERVATION_QUEUE_CONCURRENCY;
     expect(maxInFlight).toBe(3);
     expect(reservationService.processNextReservation).toHaveBeenCalledTimes(50);
     expect(metrics.observeSchedulerBatch).toHaveBeenCalledWith(
@@ -76,9 +78,9 @@ describe('ReservationScheduler metrics', () => {
   });
 
   it('reads queue concurrency from the environment with a safe default', () => {
-    expect(queueConcurrency(undefined)).toBe(3);
-    expect(queueConcurrency('0')).toBe(3);
-    expect(queueConcurrency('abc')).toBe(3);
+    expect(queueConcurrency(undefined)).toBe(1);
+    expect(queueConcurrency('0')).toBe(1);
+    expect(queueConcurrency('abc')).toBe(1);
     expect(queueConcurrency('1')).toBe(1);
     expect(queueConcurrency('500')).toBe(50);
   });

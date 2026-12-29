@@ -7,9 +7,9 @@ import { SchedulerLockService } from './scheduler-lock.service';
 const SCHEDULER_LOCK_DURATION_MS = 30_000;
 const SEAT_SYNC_INTERVAL_MS = 5_000;
 const QUEUE_BATCH_LIMIT = 50;
-// 프로세스당 DB 연결이 4개(connection_limit=4)라, 만료·좌석 동기화·조회용으로
-// 하나를 남기고 3건까지 동시에 처리한다.
-const DEFAULT_QUEUE_CONCURRENCY = 3;
+// 동시 처리(3건)는 300 RPS에서 단계별 시간이 2~10배 늘어 오히려 큐가 쌓였다
+// (auto-202612290330). 원인을 확인하기 전까지 기본은 순차 처리로 둔다.
+const DEFAULT_QUEUE_CONCURRENCY = 1;
 
 export function queueConcurrency(
   value = process.env.RESERVATION_QUEUE_CONCURRENCY,
@@ -81,8 +81,7 @@ export class ReservationScheduler {
     let processedCount = 0;
 
     try {
-      // 한 번에 최대 50개씩, 여러 건을 동시에 처리한다. 건당 시간 대부분이
-      // DB 왕복 대기라 순차 처리로는 프로세스당 초당 약 20건에 그쳤다.
+      // 한 번에 최대 50개씩, RESERVATION_QUEUE_CONCURRENCY 건까지 동시에 처리한다.
       let remaining = QUEUE_BATCH_LIMIT;
       let queueEmpty = false;
       const lane = async () => {
