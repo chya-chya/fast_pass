@@ -16,7 +16,10 @@ async function histogramCount(
   const metric = register.getSingleMetric(name);
   if (!metric) return 0;
   const data = await metric.get();
-  return data.values
+  const values = data.values as Array<
+    (typeof data.values)[number] & { metricName?: string }
+  >;
+  return values
     .filter(
       (value) =>
         value.metricName === `${name}_count` &&
