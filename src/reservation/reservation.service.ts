@@ -566,7 +566,9 @@ export class ReservationService {
         }
       } finally {
         this.observeWorkerStage('db_transaction', transactionStartedAt);
-        await stopClaimHeartbeat();
+        // No separate ownership round trip here: success finalization and the
+        // failure path below both verify ownership atomically themselves.
+        await stopClaimHeartbeat({ verify: false });
       }
       transactionCommitted = true;
       this.reservationMetrics?.observePersistenceLatency(message.streamId);

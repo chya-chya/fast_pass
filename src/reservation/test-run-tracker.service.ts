@@ -23,6 +23,8 @@ export type ClaimedReservationMessage = {
   payload: string;
   deliveryCount: number;
   reclaimed: boolean;
+  // Terminal decision read in the same round trip as the claim ('' = none).
+  prefetchedTerminal?: string;
 };
 
 export type ReservationTerminalDecision =
@@ -52,6 +54,51 @@ const TRACKING_TTL_SECONDS = 24 * 60 * 60;
 const MIN_RECLAIM_IDLE_MS = 100;
 const TERMINAL_SEPARATOR = '\u001f';
 const CLAIM_OWNERSHIP_LOST = '__CLAIM_OWNERSHIP_LOST__';
+
+// One round trip instead of three: reclaim stale work (with its delivery
+// count), otherwise read new work, then read the message's terminal decision.
+// Every key shares the {queue:reservations} hash tag.
+const CLAIM_SCRIPT = `
+  local claimed = redis.call('xautoclaim', KEYS[1], ARGV[1], ARGV[2], ARGV[3], ARGV[4], 'COUNT', 1)
+  local cursor = claimed[1]
+  local entry = claimed[2][1]
+  local reclaimed = 0
+  local delivery = 1
+  if entry then
+    reclaimed = 1
+    local pending = redis.call('xpending', KEYS[1], ARGV[1], entry[1], entry[1], 1)
+    if pending[1] then delivery = pending[1][4] end
+  else
+    local fresh = redis.call('xreadgroup', 'GROUP', ARGV[1], ARGV[2], 'COUNT', 1, 'STREAMS', KEYS[1], '>')
+    if fresh and fresh[1] and fresh[1][2][1] then entry = fresh[1][2][1] end
+  end
+  if not entry then return {cursor} end
+  local fields = entry[2]
+  local reservation = 'unknown'
+  for index = 1, #fields, 2 do
+    if fields[index] == 'reservationId' and fields[index + 1] ~= '' then
+      reservation = fields[index + 1]
+    end
+  end
+  local terminal = redis.call('get', ARGV[5] .. reservation .. ':' .. entry[1]) or ''
+  return {cursor, entry[1], fields, delivery, reclaimed, terminal}
+`;
+
+// Terminal decision and acknowledgement in one atomic step. With no
+// intermediate state there is nothing to resume, so the terminal key is
+// removed together with the stream entry.
+const FINALIZE_SUCCESS_SCRIPT = `
+  local pending = redis.call('xpending', KEYS[1], ARGV[1], ARGV[2], ARGV[2], 1)
+  if #pending == 0 or pending[1][2] ~= ARGV[3] then
+    return '${CLAIM_OWNERSHIP_LOST}'
+  end
+  local existing = redis.call('get', KEYS[2])
+  if existing and existing ~= ARGV[4] then return existing end
+  redis.call('xack', KEYS[1], ARGV[1], ARGV[2])
+  redis.call('xdel', KEYS[1], ARGV[2])
+  redis.call('del', KEYS[2])
+  return ARGV[4]
+`;
 
 type StreamEntry = [string, string[]];
 
@@ -394,37 +441,27 @@ export class TestRunTrackerService implements OnModuleInit {
   }
 
   private async claim(): Promise<ClaimedReservationMessage | null> {
-    const reclaimed = (await this.redis.xautoclaim(
+    const result = (await this.redis.eval(
+      CLAIM_SCRIPT,
+      1,
       RESERVATION_STREAM,
       RESERVATION_CONSUMER_GROUP,
       this.consumerName,
       this.reclaimIdleMs(),
       this.reclaimCursor,
-      'COUNT',
-      1,
-    )) as [string, StreamEntry[]];
-    this.reclaimCursor = reclaimed[0] || '0-0';
-    const reclaimedEntry = reclaimed[1]?.[0];
-    if (reclaimedEntry) {
-      return this.parseEntry(
-        reclaimedEntry,
-        await this.deliveryCount(reclaimedEntry[0]),
-        true,
-      );
-    }
-
-    const fresh = (await this.redis.xreadgroup(
-      'GROUP',
-      RESERVATION_CONSUMER_GROUP,
-      this.consumerName,
-      'COUNT',
-      1,
-      'STREAMS',
-      RESERVATION_STREAM,
-      '>',
-    )) as [string, StreamEntry[]][] | null;
-    const freshEntry = fresh?.[0]?.[1]?.[0];
-    return freshEntry ? this.parseEntry(freshEntry, 1, false) : null;
+      RESERVATION_TERMINAL_PREFIX,
+    )) as [string, string?, string[]?, number?, number?, string?];
+    this.reclaimCursor = result[0] || '0-0';
+    const [, streamId, fields, deliveryCount, reclaimed, terminal] = result;
+    if (!streamId || !fields) return null;
+    return {
+      ...this.parseEntry(
+        [streamId, fields],
+        Number(deliveryCount || 1),
+        Number(reclaimed) === 1,
+      ),
+      prefetchedTerminal: terminal ?? '',
+    };
   }
 
   async claimNext(): Promise<ClaimedReservationMessage | null> {
@@ -446,7 +483,10 @@ export class TestRunTrackerService implements OnModuleInit {
   async terminalDecision(
     message: ClaimedReservationMessage,
   ): Promise<ReservationTerminalDecision | null> {
-    const value = await this.redis.get(this.terminalKey(message));
+    const value =
+      message.prefetchedTerminal !== undefined
+        ? message.prefetchedTerminal
+        : await this.redis.get(this.terminalKey(message));
     return value ? this.parseTerminalValue(value) : null;
   }
 
@@ -476,7 +516,11 @@ export class TestRunTrackerService implements OnModuleInit {
     }
   }
 
-  startClaimHeartbeat(message: ClaimedReservationMessage): () => Promise<void> {
+  // The returned stop function verifies ownership one last time unless the
+  // caller's next step verifies it atomically anyway (success finalization).
+  startClaimHeartbeat(
+    message: ClaimedReservationMessage,
+  ): (options?: { verify?: boolean }) => Promise<void> {
     const heartbeatMs = Math.max(25, Math.floor(this.reclaimIdleMs() / 3));
     let stopped = false;
     let inFlight: Promise<void> | undefined;
@@ -489,11 +533,11 @@ export class TestRunTrackerService implements OnModuleInit {
         });
     };
     const timer = setInterval(refresh, heartbeatMs);
-    return async () => {
+    return async ({ verify = true } = {}) => {
       stopped = true;
       clearInterval(timer);
       await inFlight;
-      await this.assertClaimOwnership(message);
+      if (verify) await this.assertClaimOwnership(message);
     };
   }
 
@@ -506,6 +550,7 @@ export class TestRunTrackerService implements OnModuleInit {
     if (this.usesCompactRemoteTracking()) {
       await this.redis.eval(
         `
+          if redis.call('getbit', KEYS[3], ARGV[1]) == 1 then return 0 end
           local is_first = redis.call('setbit', KEYS[1], ARGV[1], 1) == 0
           if is_first then
             redis.call('hincrby', KEYS[2], 'processing_started', 1)
@@ -515,9 +560,10 @@ export class TestRunTrackerService implements OnModuleInit {
           redis.call('expire', KEYS[2], ARGV[2])
           return is_first and 1 or 0
         `,
-        2,
+        3,
         `${base}processing_bitmap`,
         `${base}counters`,
+        `${base}terminal_success_bitmap`,
         this.requestIndex(data.runId, data.requestId),
         TRACKING_TTL_SECONDS,
       );
@@ -525,6 +571,7 @@ export class TestRunTrackerService implements OnModuleInit {
     }
     await this.redis.eval(
       `
+        if redis.call('hget', KEYS[3], ARGV[1]) == 'SUCCESS' then return 0 end
         local is_first = redis.call('hsetnx', KEYS[1], ARGV[1], ARGV[2])
         if is_first == 1 then
           redis.call('hincrby', KEYS[2], 'processing_started', 1)
@@ -536,9 +583,10 @@ export class TestRunTrackerService implements OnModuleInit {
         redis.call('expire', KEYS[2], ARGV[3])
         return is_first
       `,
-      2,
+      3,
       `${base}processing`,
       `${base}counters`,
+      `${base}terminal`,
       data.id,
       JSON.stringify({
         requestId: data.requestId,
@@ -671,7 +719,10 @@ export class TestRunTrackerService implements OnModuleInit {
     message: ClaimedReservationMessage,
     data: TrackedReservationData | undefined,
   ): Promise<void> {
-    await this.beginFinalization(message, 'SUCCESS');
+    // Tracking first (idempotent per request), then terminal decision and
+    // acknowledgement in one atomic step. If the process stops in between, the
+    // message is reclaimed, finds its reservation committed, and the tracking
+    // scripts ignore the repeat.
     if (data?.runId && data.requestId) {
       const base = this.base(data.runId);
       if (this.usesCompactRemoteTracking()) {
@@ -693,11 +744,9 @@ export class TestRunTrackerService implements OnModuleInit {
           this.requestIndex(data.runId, data.requestId),
           TRACKING_TTL_SECONDS,
         );
-        await this.acknowledge(message);
-        return;
-      }
-      await this.redis.eval(
-        `
+      } else {
+        await this.redis.eval(
+          `
           if redis.call('hsetnx', KEYS[1], ARGV[1], 'SUCCESS') == 0 then return 0 end
           redis.call('sadd', KEYS[2], ARGV[1])
           redis.call('hdel', KEYS[3], ARGV[1])
@@ -709,16 +758,39 @@ export class TestRunTrackerService implements OnModuleInit {
           redis.call('expire', KEYS[4], ARGV[2])
           return 1
         `,
-        4,
-        `${base}terminal`,
-        `${base}processed`,
-        `${base}processing`,
-        `${base}counters`,
-        data.id,
-        TRACKING_TTL_SECONDS,
-      );
+          4,
+          `${base}terminal`,
+          `${base}processed`,
+          `${base}processing`,
+          `${base}counters`,
+          data.id,
+          TRACKING_TTL_SECONDS,
+        );
+      }
     }
-    await this.acknowledge(message);
+    await this.finalizeSuccess(message);
+  }
+
+  private async finalizeSuccess(
+    message: ClaimedReservationMessage,
+  ): Promise<void> {
+    const terminalValue = this.terminalValue('SUCCESS');
+    const result = await this.redis.eval(
+      FINALIZE_SUCCESS_SCRIPT,
+      2,
+      RESERVATION_STREAM,
+      this.terminalKey(message),
+      RESERVATION_CONSUMER_GROUP,
+      message.streamId,
+      this.consumerName,
+      terminalValue,
+    );
+    if (result === CLAIM_OWNERSHIP_LOST) {
+      throw new ReservationClaimOwnershipError();
+    }
+    if (result !== terminalValue) {
+      throw new Error('reservation terminal status conflict');
+    }
   }
 
   async markFailure(
