@@ -41,8 +41,18 @@ const EXPIRATION_HISTOGRAMS = Object.freeze({
   rows: 'reservation_expiration_run_rows',
 });
 
+// Optional app-internal diagnostics (APP_INTERNAL_METRICS_ENABLED=true).
+const APP_INTERNAL_HISTOGRAMS = Object.freeze({
+  redisCommand: 'app_redis_command_seconds',
+  dbPoolAcquire: 'app_db_pool_acquire_seconds',
+  eventLoopUtilization: 'app_event_loop_utilization',
+});
+
 const HISTOGRAM_NAMES = new Set([
   WORKER_STAGE_HISTOGRAM,
+  APP_INTERNAL_HISTOGRAMS.redisCommand,
+  APP_INTERNAL_HISTOGRAMS.dbPoolAcquire,
+  APP_INTERNAL_HISTOGRAMS.eventLoopUtilization,
   EXPIRATION_HISTOGRAMS.seconds,
   EXPIRATION_HISTOGRAMS.rows,
   'reservation_persistence_latency_seconds',
@@ -223,6 +233,67 @@ export function summarizeExpirationRuns(start, end) {
     runSeconds: histogramWindow(start, end, EXPIRATION_HISTOGRAMS.seconds),
     runRows: histogramWindow(start, end, EXPIRATION_HISTOGRAMS.rows),
   };
+}
+
+function withLabelOnly(snapshot, histogramName, label, value) {
+  return {
+    ...snapshot,
+    series: snapshot.series.filter(
+      (item) =>
+        !item.name.startsWith(histogramName) || item.labels[label] === value,
+    ),
+  };
+}
+
+function labelValues(snapshot, histogramName, label) {
+  return [
+    ...new Set(
+      snapshot.series
+        .filter(
+          (item) =>
+            item.name === `${histogramName}_count` &&
+            item.labels[label] !== undefined,
+        )
+        .map((item) => item.labels[label]),
+    ),
+  ].sort();
+}
+
+// App-internal diagnostics between two snapshots. Null when the app does not
+// export them (older images or APP_INTERNAL_METRICS_ENABLED unset).
+export function summarizeAppInternals(start, end) {
+  const name = APP_INTERNAL_HISTOGRAMS.redisCommand;
+  const commands = labelValues(end, name, 'command');
+  const redisCommandSeconds = Object.fromEntries(
+    commands
+      .map((command) => [
+        command,
+        histogramWindow(
+          withLabelOnly(start, name, 'command', command),
+          withLabelOnly(end, name, 'command', command),
+          name,
+        ),
+      ])
+      .filter(([, window]) => window.count),
+  );
+  const dbPoolAcquireSeconds = histogramWindow(
+    start,
+    end,
+    APP_INTERNAL_HISTOGRAMS.dbPoolAcquire,
+  );
+  const eventLoopUtilization = histogramWindow(
+    start,
+    end,
+    APP_INTERNAL_HISTOGRAMS.eventLoopUtilization,
+  );
+  if (
+    commands.length === 0 &&
+    !dbPoolAcquireSeconds.count &&
+    !eventLoopUtilization.count
+  ) {
+    return null;
+  }
+  return { redisCommandSeconds, dbPoolAcquireSeconds, eventLoopUtilization };
 }
 
 function missingMetrics(snapshot) {

@@ -356,6 +356,8 @@ async function main() {
           trends: watchdog.trends,
           workerStageSeconds: watchdog.workerStageSeconds ?? null,
           expirationRuns: watchdog.expirationRuns ?? null,
+          appInternals: watchdog.appInternals ?? null,
+          queueTimeline: watchdog.queueTimeline ?? null,
         },
       },
       database: {

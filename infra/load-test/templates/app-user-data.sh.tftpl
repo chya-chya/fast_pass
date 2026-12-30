@@ -58,6 +58,7 @@ RESERVATION_QUEUE_METRICS_COLLECTOR=${queue_metrics_collector}
 PM2_APP_INSTANCES=${pm2_instances}
 WORKER_METRICS_ENABLED=true
 WORKER_METRICS_BASE_PORT=9300
+APP_INTERNAL_METRICS_ENABLED=true
 EOF
 chmod 0600 /etc/fast-pass/app.env
 unset secret_json db_user db_password jwt_secret jwt_refresh_secret preflight_token imds_token instance_id

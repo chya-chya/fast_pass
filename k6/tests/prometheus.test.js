@@ -3,6 +3,7 @@ import test from 'node:test';
 
 import {
   parsePrometheusSnapshot,
+  summarizeAppInternals,
   summarizeExpirationRuns,
   summarizePrometheusWindow,
 } from '../lib/prometheus.js';
@@ -124,4 +125,43 @@ test('summarizes expiration runs between two worker snapshots', () => {
   assert.equal(result.runSeconds.count, 3);
   assert.equal(result.runRows.count, 3);
   assert.equal(result.runRows.sum, 3000);
+});
+
+test('summarizes app-internal Redis, pool, and event loop histograms', () => {
+  const internals = (getCount, evalCount, poolCount, loopCount) =>
+    parsePrometheusSnapshot(
+      [
+        `app_redis_command_seconds_bucket{command="get",le="0.001",${labels}} ${getCount}`,
+        `app_redis_command_seconds_bucket{command="get",le="+Inf",${labels}} ${getCount}`,
+        `app_redis_command_seconds_sum{command="get",${labels}} ${getCount * 0.001}`,
+        `app_redis_command_seconds_count{command="get",${labels}} ${getCount}`,
+        `app_redis_command_seconds_bucket{command="eval",le="0.05",${labels}} ${evalCount}`,
+        `app_redis_command_seconds_bucket{command="eval",le="+Inf",${labels}} ${evalCount}`,
+        `app_redis_command_seconds_sum{command="eval",${labels}} ${evalCount * 0.04}`,
+        `app_redis_command_seconds_count{command="eval",${labels}} ${evalCount}`,
+        `app_db_pool_acquire_seconds_bucket{le="0.01",${labels}} ${poolCount}`,
+        `app_db_pool_acquire_seconds_bucket{le="+Inf",${labels}} ${poolCount}`,
+        `app_db_pool_acquire_seconds_sum{${labels}} ${poolCount * 0.002}`,
+        `app_db_pool_acquire_seconds_count{${labels}} ${poolCount}`,
+        `app_event_loop_utilization_bucket{le="0.5",${labels}} ${loopCount}`,
+        `app_event_loop_utilization_bucket{le="+Inf",${labels}} ${loopCount}`,
+        `app_event_loop_utilization_sum{${labels}} ${loopCount * 0.4}`,
+        `app_event_loop_utilization_count{${labels}} ${loopCount}`,
+      ].join('\n'),
+    );
+  const result = summarizeAppInternals(
+    internals(10, 5, 4, 2),
+    internals(30, 5, 10, 8),
+  );
+  assert.deepEqual(Object.keys(result.redisCommandSeconds), ['get']);
+  assert.equal(result.redisCommandSeconds.get.count, 20);
+  assert.equal(result.redisCommandSeconds.get.p95UpperBound, 0.001);
+  assert.equal(result.dbPoolAcquireSeconds.count, 6);
+  assert.equal(result.eventLoopUtilization.count, 6);
+  assert.equal(result.eventLoopUtilization.p50UpperBound, 0.5);
+});
+
+test('app-internal summary is null when the app does not export it', () => {
+  const empty = parsePrometheusSnapshot('');
+  assert.equal(summarizeAppInternals(empty, empty), null);
 });

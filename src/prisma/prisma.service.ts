@@ -2,6 +2,10 @@ import { Injectable, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { PrismaClient } from '@prisma/client';
 import { PrismaPg } from '@prisma/adapter-pg';
 import { Pool } from 'pg';
+import {
+  appInternalsEnabled,
+  instrumentPool,
+} from '../observability/app-internals';
 
 export function databaseSslRejectUnauthorized(value?: string): boolean {
   return value === 'true';
@@ -58,6 +62,7 @@ export class PrismaService
     }
 
     const pool = new Pool(poolConfig);
+    if (appInternalsEnabled()) instrumentPool(pool);
     const adapter = new PrismaPg(pool);
     super({ adapter });
   }

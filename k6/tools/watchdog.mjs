@@ -42,11 +42,14 @@ import {
   collectPm2Snapshots,
 } from './metrics-source.mjs';
 import {
+  summarizeAppInternals,
   summarizeExpirationRuns,
   summarizeWorkerStages,
 } from '../lib/prometheus.js';
+import { recordQueueTimeline } from './queue-timeline.mjs';
 
 const { Pool } = pg;
+
 const execFileAsync = promisify(execFile);
 // A 60 s RDS/ElastiCache datapoint is stamped with its period start and is
 // often published 2-4 minutes later (observed in ap-southeast-2), so a 3 minute
@@ -542,6 +545,8 @@ async function main() {
     databaseActivity: emptyDatabaseActivityTotals(),
     workerStageSeconds: null,
     expirationRuns: null,
+    appInternals: null,
+    queueTimeline: [],
     databaseStatements: null,
     lastMonitoringFailure: null,
     monitoringInputs: {
@@ -651,6 +656,14 @@ async function main() {
         );
       } catch {
         state.expirationRuns = null;
+      }
+      try {
+        state.appInternals = summarizeAppInternals(
+          applicationWindow.first,
+          applicationWindow.last,
+        );
+      } catch {
+        state.appInternals = null;
       }
     }
     state.status = status;
@@ -840,6 +853,15 @@ async function main() {
         state.trends.queueLastDepth = queueDepth;
         previousRssBytes = rssBytes;
         previousQueueDepth = queueDepth;
+        if (!preflightOnly) {
+          recordQueueTimeline(
+            state,
+            Date.now(),
+            queueDepth,
+            metricValue(snapshot, 'reservation_processed_total'),
+            eventLoopLagMs,
+          );
+        }
         state.maxima.unexpectedErrorRate = Math.max(
           state.maxima.unexpectedErrorRate,
           unexpectedErrorRate,

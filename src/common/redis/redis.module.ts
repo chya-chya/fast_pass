@@ -1,6 +1,10 @@
 import { Global, Module } from '@nestjs/common';
 import { ConfigModule, ConfigService } from '@nestjs/config';
 import Redis from 'ioredis';
+import {
+  appInternalsEnabled,
+  instrumentRedis,
+} from '../../observability/app-internals';
 
 export function redisClusterTlsOptions(verifyHostname?: string) {
   return verifyHostname === 'true'
@@ -42,7 +46,7 @@ export function redisClusterTlsOptions(verifyHostname?: string) {
           });
         }
 
-        return new Redis({
+        const client = new Redis({
           host,
           port,
           tls: useTls ? {} : undefined,
@@ -56,6 +60,7 @@ export function redisClusterTlsOptions(verifyHostname?: string) {
           // 1,000명 동시 요청 시 파이프라이닝을 위해 큐 크기 조절
           maxRetriesPerRequest: 3, // 무한 대기 방지 (지연 누적 차단)
         });
+        return appInternalsEnabled() ? instrumentRedis(client) : client;
       },
       inject: [ConfigService],
     },
