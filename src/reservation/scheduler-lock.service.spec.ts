@@ -65,4 +65,30 @@ describe('SchedulerLockService', () => {
       ),
     ).rejects.toThrow('task failed');
   });
+
+  it('claims one interval slot with SET NX PX and fails closed on errors', async () => {
+    const set = jest
+      .fn()
+      .mockResolvedValueOnce('OK')
+      .mockResolvedValueOnce(null)
+      .mockRejectedValueOnce(new Error('redis down'));
+    const service = new SchedulerLockService({ set } as never);
+
+    await expect(service.claimInterval('slots:test', 5_000)).resolves.toBe(
+      true,
+    );
+    await expect(service.claimInterval('slots:test', 5_000)).resolves.toBe(
+      false,
+    );
+    await expect(service.claimInterval('slots:test', 5_000)).resolves.toBe(
+      false,
+    );
+    expect(set).toHaveBeenCalledWith(
+      'slots:test',
+      expect.any(String),
+      'PX',
+      5_000,
+      'NX',
+    );
+  });
 });

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 import { execFile } from 'node:child_process';
-import { readFile, writeFile } from 'node:fs/promises';
+import { readdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -19,6 +19,20 @@ const examplePath = path.join(
   'remote',
   'remote-approval.example.json',
 );
+
+const migrationsDirectory = path.join(repositoryRoot, 'prisma', 'migrations');
+
+// The app image is built from this checkout, so the newest migration folder is
+// the migration the health endpoint will report once `prisma migrate deploy` runs.
+export async function latestMigrationId(directory = migrationsDirectory) {
+  const entries = await readdir(directory, { withFileTypes: true });
+  const ids = entries
+    .filter((entry) => entry.isDirectory() && /^\d{14}/.test(entry.name))
+    .map((entry) => entry.name)
+    .sort();
+  if (ids.length === 0) throw new Error(`no migrations found in ${directory}`);
+  return ids[ids.length - 1];
+}
 
 const REQUIRED_VALUE_FLAGS = new Set([
   '--approval-id',
@@ -104,6 +118,7 @@ export async function buildCandidateApprovalDraft(
     },
     environment: {
       ...template.environment,
+      expectedMigrationId: await latestMigrationId(),
       id: descriptor.environment_id,
       baseUrl: outputValue(outputs, 'internal_base_url'),
       awsAccountId: outputValue(outputs, 'aws_account_id'),

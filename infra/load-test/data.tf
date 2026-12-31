@@ -6,6 +6,33 @@ resource "aws_db_subnet_group" "this" {
 resource "aws_db_parameter_group" "postgres" {
   name   = "${local.name}-postgres16"
   family = "postgres16"
+
+  # Query statistics and plans for diagnosing slow persistence. Applied at creation.
+  parameter {
+    name         = "shared_preload_libraries"
+    value        = "pg_stat_statements,auto_explain"
+    apply_method = "pending-reboot"
+  }
+
+  # Slow statements, lock waits (with the blocking process) and the plans of
+  # slow statements go to the PostgreSQL log, which teardown copies to the
+  # results bucket before the instance is destroyed.
+  parameter {
+    name  = "log_min_duration_statement"
+    value = "100"
+  }
+  parameter {
+    name  = "log_lock_waits"
+    value = "1"
+  }
+  parameter {
+    name  = "deadlock_timeout"
+    value = "100"
+  }
+  parameter {
+    name  = "auto_explain.log_min_duration"
+    value = "100"
+  }
 }
 
 resource "aws_db_instance" "postgres" {

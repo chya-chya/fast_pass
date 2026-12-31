@@ -44,7 +44,12 @@ describe('TestRunTrackerService', () => {
       xpending: jest.fn().mockResolvedValue([]),
       xreadgroup: jest.fn().mockResolvedValue(null),
       get: jest.fn().mockResolvedValue(null),
-      eval: jest.fn().mockResolvedValue(1),
+      eval: jest.fn(
+        (...args: unknown[]): Promise<unknown> =>
+          Promise.resolve(
+            String(args[0]).includes("'xautoclaim'") ? ['0-0'] : 1,
+          ),
+      ),
       pipelineCommands: pipeline,
     };
   }
@@ -160,8 +165,7 @@ describe('TestRunTrackerService', () => {
       'legacy reservation queues must be drained before stream activation: {queue:reservations}:retry=1',
     );
     expect(redis.command).toHaveBeenCalledTimes(1);
-    expect(redis.xautoclaim).not.toHaveBeenCalled();
-    expect(redis.xreadgroup).not.toHaveBeenCalled();
+    expect(redis.eval).not.toHaveBeenCalled();
   });
 
   it('does not enqueue before the shared readiness check completes', async () => {
@@ -273,11 +277,17 @@ describe('TestRunTrackerService', () => {
     );
   });
 
-  it('claims new work through a consumer group after checking stale work', async () => {
+  function claimCalls(redis: ReturnType<typeof redisMock>) {
+    return redis.eval.mock.calls.filter(([script]) =>
+      String(script).includes("'xautoclaim'"),
+    );
+  }
+
+  it('claims stale or new work and its terminal decision in one script', async () => {
     configureEnvironment();
     const redis = redisMock();
     const service = new TestRunTrackerService(redis as never);
-    await service.claimNext();
+    await expect(service.claimNext()).resolves.toBeNull();
     expect(redis.xgroup).toHaveBeenCalledWith(
       'CREATE',
       RESERVATION_STREAM,
@@ -285,25 +295,21 @@ describe('TestRunTrackerService', () => {
       '0',
       'MKSTREAM',
     );
-    expect(redis.xautoclaim).toHaveBeenCalledWith(
+    const calls = claimCalls(redis);
+    expect(calls).toHaveLength(1);
+    const [script, ...args] = calls[0] as unknown as [string, ...unknown[]];
+    expect(script).toContain("'xreadgroup'");
+    expect(script).toContain("'get'");
+    expect(args).toEqual([
+      1,
       RESERVATION_STREAM,
       RESERVATION_CONSUMER_GROUP,
       expect.any(String),
       30000,
       '0-0',
-      'COUNT',
-      1,
-    );
-    expect(redis.xreadgroup).toHaveBeenCalledWith(
-      'GROUP',
-      RESERVATION_CONSUMER_GROUP,
-      expect.any(String),
-      'COUNT',
-      1,
-      'STREAMS',
-      RESERVATION_STREAM,
-      '>',
-    );
+      RESERVATION_TERMINAL_PREFIX,
+    ]);
+    expect(redis.get).not.toHaveBeenCalled();
   });
 
   it('continues stale scans from the cursor returned by XAUTOCLAIM', async () => {
@@ -315,29 +321,32 @@ describe('TestRunTrackerService', () => {
       'payload',
       '{"id":"reservation-2"}',
     ];
-    redis.xautoclaim
-      .mockResolvedValueOnce(['5-0', []])
-      .mockResolvedValueOnce(['0-0', [['9-0', secondFields]]]);
-    redis.xpending.mockResolvedValueOnce([['9-0', 'old-worker', 30000, 3]]);
+    redis.eval
+      .mockResolvedValueOnce(['5-0'])
+      .mockResolvedValueOnce([
+        '0-0',
+        '9-0',
+        secondFields,
+        3,
+        1,
+        'SUCCESS\u001f',
+      ]);
     const service = new TestRunTrackerService(redis as never);
 
     await expect(service.claimNext()).resolves.toBeNull();
-    await expect(service.claimNext()).resolves.toMatchObject({
+    const message = await service.claimNext();
+    expect(message).toMatchObject({
       streamId: '9-0',
+      reservationId: 'reservation-2',
       deliveryCount: 3,
       reclaimed: true,
+      prefetchedTerminal: 'SUCCESS\u001f',
     });
-
-    expect(redis.xautoclaim).toHaveBeenNthCalledWith(
-      2,
-      RESERVATION_STREAM,
-      RESERVATION_CONSUMER_GROUP,
-      expect.any(String),
-      30000,
-      '5-0',
-      'COUNT',
-      1,
-    );
+    expect(claimCalls(redis)[1][6]).toBe('5-0');
+    await expect(service.terminalDecision(message!)).resolves.toEqual({
+      status: 'SUCCESS',
+    });
+    expect(redis.get).not.toHaveBeenCalled();
   });
 
   it('rejects reclaim idle values that are too short for a safe heartbeat', async () => {
@@ -348,15 +357,7 @@ describe('TestRunTrackerService', () => {
 
     await service.claimNext();
 
-    expect(redis.xautoclaim).toHaveBeenCalledWith(
-      RESERVATION_STREAM,
-      RESERVATION_CONSUMER_GROUP,
-      expect.any(String),
-      30000,
-      '0-0',
-      'COUNT',
-      1,
-    );
+    expect(claimCalls(redis)[0][5]).toBe(30000);
   });
 
   it('refreshes only its own pending claim and absorbs heartbeat errors', async () => {
@@ -568,3 +569,129 @@ describe('TestRunTrackerService', () => {
     expect(new Set(queueKeys.map((key) => calculateSlot(key))).size).toBe(1);
   });
 });
+
+const liveRedisPort = process.env.TRACKER_LIVE_REDIS_PORT;
+(liveRedisPort ? describe : describe.skip)(
+  'TestRunTrackerService scripts against Redis',
+  () => {
+    const originalEnvironment = process.env;
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const Redis = require('ioredis') as typeof import('ioredis').default;
+    let redis: InstanceType<typeof Redis>;
+    const runId = 'live-run';
+    const base = 'k6:tracker-live:run:live-run:';
+
+    beforeEach(async () => {
+      process.env = {
+        ...originalEnvironment,
+        NODE_ENV: 'test',
+        ENABLE_TEST_PREFLIGHT: 'true',
+        TEST_ENVIRONMENT: 'remote-disposable',
+        TEST_ENV_ID: 'tracker-live',
+        REDIS_KEY_PREFIX: 'k6:tracker-live:',
+        ALLOW_TEST_DATA_MUTATION: 'true',
+        RESERVATION_RECLAIM_IDLE_MS: '100',
+      };
+      redis = new Redis({ port: Number(liveRedisPort) });
+      await redis.flushall();
+    });
+
+    afterEach(async () => {
+      process.env = originalEnvironment;
+      await redis.quit();
+    });
+
+    function item(index: number) {
+      return {
+        id: `reservation-${index}`,
+        userId: 'user-1',
+        seatId: `seat-${index}`,
+        reservedAt: new Date(0).toISOString(),
+        runId,
+        requestId: `${runId}-req-${String(index).padStart(6, '0')}`,
+      };
+    }
+
+    it('claims, tracks, and acknowledges a message in few round trips', async () => {
+      const tracker = new TestRunTrackerService(redis as never);
+      const data = item(1);
+      await tracker.enqueue(data);
+
+      const message = await tracker.claimNext();
+      expect(message).toMatchObject({
+        reservationId: data.id,
+        deliveryCount: 1,
+        reclaimed: false,
+        prefetchedTerminal: '',
+      });
+      await expect(tracker.terminalDecision(message!)).resolves.toBeNull();
+      await tracker.markProcessingStarted(message!, data);
+      await tracker.assertClaimOwnership(message!);
+      await tracker.markSuccess(message!, data);
+
+      await expect(redis.hgetall(`${base}counters`)).resolves.toMatchObject({
+        processing_started: '1',
+        processed_success: '1',
+        worker_in_flight: '0',
+      });
+      await expect(redis.xlen(RESERVATION_STREAM)).resolves.toBe(0);
+      await expect(
+        redis.xpending(RESERVATION_STREAM, RESERVATION_CONSUMER_GROUP),
+      ).resolves.toEqual([0, null, null, null]);
+      await expect(
+        redis.keys(`${RESERVATION_TERMINAL_PREFIX}*`),
+      ).resolves.toEqual([]);
+      await expect(tracker.claimNext()).resolves.toBeNull();
+    });
+
+    it('keeps counters balanced when a tracked message is redelivered after success tracking', async () => {
+      const first = new TestRunTrackerService(redis as never);
+      const data = item(2);
+      await first.enqueue(data);
+      const message = await first.claimNext();
+      await first.markProcessingStarted(message!, data);
+      // Success tracking ran but the worker vanished before acknowledging.
+      await redis.eval(
+        "redis.call('setbit', KEYS[1], ARGV[1], 1) redis.call('setbit', KEYS[2], ARGV[1], 0) redis.call('hincrby', KEYS[3], 'processed_success', 1) redis.call('hincrby', KEYS[3], 'worker_in_flight', -1)",
+        3,
+        `${base}terminal_success_bitmap`,
+        `${base}processing_bitmap`,
+        `${base}counters`,
+        2,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 150));
+
+      const second = new TestRunTrackerService(redis as never);
+      const reclaimed = await second.claimNext();
+      expect(reclaimed).toMatchObject({ reclaimed: true, deliveryCount: 2 });
+      await second.markProcessingStarted(reclaimed!, data);
+      await second.markSuccess(reclaimed!, data);
+
+      await expect(redis.hgetall(`${base}counters`)).resolves.toMatchObject({
+        processing_started: '1',
+        processed_success: '1',
+        worker_in_flight: '0',
+      });
+      await expect(redis.xlen(RESERVATION_STREAM)).resolves.toBe(0);
+      await expect(first.markSuccess(message!, data)).rejects.toBeInstanceOf(
+        ReservationClaimOwnershipError,
+      );
+    });
+
+    it('rejects success finalization after another worker reclaimed the message', async () => {
+      const first = new TestRunTrackerService(redis as never);
+      const data = item(3);
+      await first.enqueue(data);
+      const message = await first.claimNext();
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      const second = new TestRunTrackerService(redis as never);
+      await expect(second.claimNext()).resolves.toMatchObject({
+        reclaimed: true,
+      });
+      await expect(first.markSuccess(message!, data)).rejects.toBeInstanceOf(
+        ReservationClaimOwnershipError,
+      );
+      await expect(redis.xlen(RESERVATION_STREAM)).resolves.toBe(1);
+    });
+  },
+);

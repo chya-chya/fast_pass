@@ -10,6 +10,14 @@ import Redis from 'ioredis';
 
 import { loadConfig } from '../lib/config.js';
 import {
+  accumulateDatabaseActivity,
+  DATABASE_ACTIVITY_SQL,
+  emptyDatabaseActivityTotals,
+  STATEMENT_RESET_SQL,
+  summarizeDatabaseActivity,
+  TOP_STATEMENTS_SQL,
+} from '../lib/database-activity.js';
+import {
   calculateLinuxCpuPercent,
   calculateProcessCpuPercent,
   parseLinuxCpuCounters,
@@ -32,9 +40,17 @@ import {
   assertQueueCollectorMetrics,
   collectApplicationSnapshot,
   collectPm2Snapshots,
+  collectSlowTransactions,
 } from './metrics-source.mjs';
+import {
+  summarizeAppInternals,
+  summarizeExpirationRuns,
+  summarizeWorkerStages,
+} from '../lib/prometheus.js';
+import { recordQueueTimeline } from './queue-timeline.mjs';
 
 const { Pool } = pg;
+
 const execFileAsync = promisify(execFile);
 // A 60 s RDS/ElastiCache datapoint is stamped with its period start and is
 // often published 2-4 minutes later (observed in ap-southeast-2), so a 3 minute
@@ -435,6 +451,19 @@ async function main() {
     query_timeout: 5000,
     statement_timeout: 5000,
   });
+  // Diagnostics use their own connection so they never delay the abort probe.
+  const diagnosticsPool = new Pool({
+    connectionString: process.env.AUDIT_DATABASE_URL,
+    ssl:
+      config.expectedDbTlsMode === 'require'
+        ? { rejectUnauthorized: true }
+        : false,
+    max: 1,
+    connectionTimeoutMillis: 5000,
+    query_timeout: 3000,
+    statement_timeout: 3000,
+  });
+  diagnosticsPool.on('error', () => undefined);
   const redis = new Redis({
     host: process.env.AUDIT_REDIS_HOST,
     port: Number(process.env.AUDIT_REDIS_PORT),
@@ -514,6 +543,13 @@ async function main() {
     monitoringFailures: 0,
     monitoringFailureCounts: {},
     databaseProbeMisses: 0,
+    databaseActivity: emptyDatabaseActivityTotals(),
+    workerStageSeconds: null,
+    expirationRuns: null,
+    appInternals: null,
+    slowTransactions: null,
+    queueTimeline: [],
+    databaseStatements: null,
     lastMonitoringFailure: null,
     monitoringInputs: {
       application: config.isLocal
@@ -555,8 +591,92 @@ async function main() {
   const cloudwatchCache = { value: null, collectedAt: 0, staleSince: null };
   const databaseProbe = { lastResult: null, failingSince: null };
 
+  const captureTopStatements = async () => {
+    if (preflightOnly || !statementsReset) return;
+    try {
+      const result = await diagnosticsPool.query(TOP_STATEMENTS_SQL);
+      state.databaseStatements = {
+        status: 'available',
+        scope: statementsSinceReset ? 'this-run' : 'since-database-creation',
+        top: result.rows,
+      };
+    } catch (error) {
+      state.databaseStatements = {
+        status: 'unavailable',
+        reason: String(error?.message || error).slice(0, 120),
+      };
+    }
+  };
+  let statementsReset = false;
+  let statementsSinceReset = false;
+  if (!preflightOnly) {
+    try {
+      await diagnosticsPool.query(STATEMENT_RESET_SQL[0]);
+      statementsReset = true;
+      // Resetting may need extra privileges. Without it the snapshot covers
+      // the disposable database since creation, which is recorded below.
+      await diagnosticsPool.query(STATEMENT_RESET_SQL[1]);
+      statementsSinceReset = true;
+    } catch (error) {
+      if (!statementsReset) {
+        state.databaseStatements = {
+          status: 'unavailable',
+          reason: String(error?.message || error).slice(0, 120),
+        };
+      }
+    }
+  }
+  const sampleDatabaseActivity = async () => {
+    if (preflightOnly) return null;
+    try {
+      const result = await diagnosticsPool.query(DATABASE_ACTIVITY_SQL);
+      const activity = summarizeDatabaseActivity(result.rows);
+      accumulateDatabaseActivity(state.databaseActivity, activity);
+      return activity;
+    } catch {
+      state.databaseActivity.probeFailures += 1;
+      return null;
+    }
+  };
+  const applicationWindow = { first: null, last: null };
   const finish = async (status, abortReason = null) => {
     if (state.finishedAt) return;
+    await captureTopStatements();
+    if (applicationWindow.first && applicationWindow.last) {
+      try {
+        state.workerStageSeconds = summarizeWorkerStages(
+          applicationWindow.first,
+          applicationWindow.last,
+        );
+      } catch {
+        state.workerStageSeconds = null;
+      }
+      try {
+        state.expirationRuns = summarizeExpirationRuns(
+          applicationWindow.first,
+          applicationWindow.last,
+        );
+      } catch {
+        state.expirationRuns = null;
+      }
+      try {
+        state.slowTransactions = await collectSlowTransactions(
+          config,
+          Date.parse(state.startedAt),
+          Date.now(),
+        );
+      } catch {
+        state.slowTransactions = null;
+      }
+      try {
+        state.appInternals = summarizeAppInternals(
+          applicationWindow.first,
+          applicationWindow.last,
+        );
+      } catch {
+        state.appInternals = null;
+      }
+    }
     state.status = status;
     state.abortReason = abortReason;
     state.finishedAt = new Date().toISOString();
@@ -655,6 +775,10 @@ async function main() {
                 }),
           ),
         ]);
+        if (!preflightOnly) {
+          applicationWindow.first ??= snapshot;
+          applicationWindow.last = snapshot;
+        }
         const requests = metricValue(snapshot, 'reservation_request_total');
         const unexpected = metricValue(
           snapshot,
@@ -740,6 +864,15 @@ async function main() {
         state.trends.queueLastDepth = queueDepth;
         previousRssBytes = rssBytes;
         previousQueueDepth = queueDepth;
+        if (!preflightOnly) {
+          recordQueueTimeline(
+            state,
+            Date.now(),
+            queueDepth,
+            metricValue(snapshot, 'reservation_processed_total'),
+            eventLoopLagMs,
+          );
+        }
         state.maxima.unexpectedErrorRate = Math.max(
           state.maxima.unexpectedErrorRate,
           unexpectedErrorRate,
@@ -851,6 +984,8 @@ async function main() {
         }
         sample.cloudwatchObservations = awsSample.cloudwatchObservations;
         sample.violations = currentViolations;
+        const databaseActivity = await sampleDatabaseActivity();
+        if (databaseActivity) sample.databaseActivity = databaseActivity;
         if (!preflightOnly) {
           await appendFile(timeseriesPath, `${JSON.stringify(sample)}\n`, {
             mode: 0o600,
@@ -986,7 +1121,7 @@ async function main() {
     }
     await finish('COMPLETED');
   } finally {
-    await Promise.allSettled([pool.end(), redis.quit()]);
+    await Promise.allSettled([pool.end(), diagnosticsPool.end(), redis.quit()]);
   }
 }
 

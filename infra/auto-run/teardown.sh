@@ -50,6 +50,18 @@ if [[ ${has_state} -eq 1 ]]; then
     | jq 'with_entries(select(.value.sensitive != true) | .value = .value.value)' \
     | aws s3 cp - "${results_prefix}/terraform-outputs.json" --only-show-errors || true
 fi
+# 1b. PostgreSQL 로그(느린 문장·락 대기·실행 계획) 보존: 인스턴스와 함께 사라지므로 철거 전에 복사
+if [[ ${has_state} -eq 1 ]]; then
+  db_id="$(terraform -chdir="${tf_dir}" output -raw database_identifier 2>/dev/null || true)"
+  if [[ -n "${db_id}" ]]; then
+    for log_file in $(aws rds describe-db-log-files --db-instance-identifier "${db_id}" \
+      --query 'DescribeDBLogFiles[].LogFileName' --output text 2>/dev/null); do
+      aws rds download-db-log-file-portion --db-instance-identifier "${db_id}" \
+        --log-file-name "${log_file}" --starting-token 0 --output text 2>/dev/null \
+        | gzip | aws s3 cp - "${results_prefix}/db-logs/$(basename "${log_file}").gz" --only-show-errors || true
+    done
+  fi
+fi
 for name in matrix.json execute.json generator.json published.json; do
   [[ -f "${state_dir}/${name}" ]] && aws s3 cp "${state_dir}/${name}" "${results_prefix}/${name}" --only-show-errors
 done

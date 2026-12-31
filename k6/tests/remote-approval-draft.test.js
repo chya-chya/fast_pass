@@ -3,6 +3,7 @@ import test from 'node:test';
 
 import {
   buildCandidateApprovalDraft,
+  latestMigrationId,
   parseDraftArguments,
 } from '../tools/remote-approval-draft.mjs';
 
@@ -130,4 +131,14 @@ test('binds all resume lineage fields into the draft', async () => {
   );
   assert.equal(draft.draft.resume.sourceVersionId, 'source-version');
   assert.deepEqual(draft.draft.images.runner, source.images.runner);
+});
+
+test('draft expects the newest repository migration', async () => {
+  const draft = await buildCandidateApprovalDraft(
+    parseDraftArguments(argumentsList),
+    outputs(),
+  );
+  const latest = await latestMigrationId();
+  assert.equal(draft.draft.environment.expectedMigrationId, latest);
+  assert.match(latest, /^\d{14}_/);
 });
