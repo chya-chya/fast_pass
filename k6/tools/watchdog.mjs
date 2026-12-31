@@ -40,6 +40,7 @@ import {
   assertQueueCollectorMetrics,
   collectApplicationSnapshot,
   collectPm2Snapshots,
+  collectSlowTransactions,
 } from './metrics-source.mjs';
 import {
   summarizeAppInternals,
@@ -546,6 +547,7 @@ async function main() {
     workerStageSeconds: null,
     expirationRuns: null,
     appInternals: null,
+    slowTransactions: null,
     queueTimeline: [],
     databaseStatements: null,
     lastMonitoringFailure: null,
@@ -656,6 +658,15 @@ async function main() {
         );
       } catch {
         state.expirationRuns = null;
+      }
+      try {
+        state.slowTransactions = await collectSlowTransactions(
+          config,
+          Date.parse(state.startedAt),
+          Date.now(),
+        );
+      } catch {
+        state.slowTransactions = null;
       }
       try {
         state.appInternals = summarizeAppInternals(

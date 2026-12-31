@@ -1,6 +1,7 @@
 import { createServer, Server } from 'node:http';
 import { hostname } from 'node:os';
 import { register } from 'prom-client';
+import { slowTransactionSnapshot } from './slow-transactions';
 
 const MIN_PORT = 1024;
 const MAX_PORT = 65535;
@@ -38,6 +39,14 @@ export async function startWorkerMetricsServer(): Promise<Server | null> {
   });
 
   const server = createServer((request, response) => {
+    if (request.method === 'GET' && request.url === '/slow-transactions') {
+      response.writeHead(200, {
+        'Cache-Control': 'no-store',
+        'Content-Type': 'application/json',
+      });
+      response.end(JSON.stringify(slowTransactionSnapshot()));
+      return;
+    }
     if (request.method !== 'GET' || request.url !== '/metrics') {
       response.writeHead(404, { 'Content-Type': 'text/plain' });
       response.end('not found\n');

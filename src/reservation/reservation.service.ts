@@ -1,3 +1,4 @@
+import { TransactionStepTimer } from '../observability/slow-transactions';
 import {
   BadRequestException,
   Injectable,
@@ -484,20 +485,26 @@ export class ReservationService {
         this.testRunTracker.startClaimHeartbeat(message);
 
       const transactionStartedAt = process.hrtime.bigint();
+      const stepTimer = new TransactionStepTimer();
+      let transactionOutcome = 'error';
       try {
         await this.prisma.$transaction(async (tx) => {
+          stepTimer.mark('begin');
           const existing = await tx.reservation.findUnique({
             where: { id },
           });
+          stepTimer.mark('existing_select');
           if (existing) {
             if (this.matchesQueueData(existing, data!)) {
               await this.testRunTracker.assertClaimOwnership(message!);
+              stepTimer.mark('ownership');
               return;
             }
             throw new PermanentQueueMessageError('IDEMPOTENCY_CONFLICT');
           }
 
           const seat = await tx.seat.findUnique({ where: { id: seatId } });
+          stepTimer.mark('seat_select');
 
           if (!seat) {
             throw new NotFoundException('좌석을 찾을 수 없습니다.');
@@ -521,6 +528,7 @@ export class ReservationService {
             },
           });
 
+          stepTimer.mark('seat_update');
           if (count === 0) {
             throw new ConflictException(
               'DB: 좌석 선점 실패 (Optimistic Lock Collision)',
@@ -540,11 +548,15 @@ export class ReservationService {
               testRequestId: requestId,
             },
           });
+          stepTimer.mark('reservation_insert');
 
           // 잔여 좌석 감소 로직 제거 (Performance 테이블 락 방지)
           // 별도 스케줄러가 주기적으로 동기화함
           await this.testRunTracker.assertClaimOwnership(message!);
+          stepTimer.mark('ownership');
         });
+        stepTimer.mark('commit');
+        transactionOutcome = 'committed';
       } catch (error) {
         if (
           error instanceof PermanentQueueMessageError ||
@@ -565,6 +577,7 @@ export class ReservationService {
           throw new PermanentQueueMessageError('IDEMPOTENCY_CONFLICT');
         }
       } finally {
+        stepTimer.finish(transactionOutcome);
         this.observeWorkerStage('db_transaction', transactionStartedAt);
         // No separate ownership round trip here: success finalization and the
         // failure path below both verify ownership atomically themselves.

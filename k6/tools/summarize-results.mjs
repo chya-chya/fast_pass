@@ -138,6 +138,9 @@ async function summarize(directory) {
         null,
       expirationRuns: server?.app?.summary?.expirationRuns ?? null,
       appInternals: server?.app?.summary?.appInternals ?? null,
+      slowTransactions: server?.app?.summary?.slowTransactions
+        ? { ...server.app.summary.slowTransactions, slowest: undefined }
+        : null,
       queueTimeline: server?.app?.summary?.queueTimeline ?? null,
       databaseSettle: server?.database?.settle ?? null,
       pm2Restarts: server?.pm2?.processRestarts ?? null,

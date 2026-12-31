@@ -357,6 +357,7 @@ async function main() {
           workerStageSeconds: watchdog.workerStageSeconds ?? null,
           expirationRuns: watchdog.expirationRuns ?? null,
           appInternals: watchdog.appInternals ?? null,
+          slowTransactions: watchdog.slowTransactions ?? null,
           queueTimeline: watchdog.queueTimeline ?? null,
         },
       },
